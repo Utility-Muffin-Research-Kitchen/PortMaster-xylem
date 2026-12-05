@@ -1,0 +1,15 @@
+--- control.txt
++++ control.txt
+@@ -176,4 +176,12 @@
+ fi
+ 
+ export GPTOKEYB2="$ESUDO env LD_PRELOAD=$controlfolder/libinterpose.${DEVICE_ARCH}.so $controlfolder/gptokeyb2 $ESUDOKILL2"
+ export GPTOKEYB="$ESUDO $controlfolder/gptokeyb $ESUDOKILL"
++
++# Leaf on xylem: every port gets Leaf's settings and get_controls, whether its
++# script sources mod_Leaf.txt before get_controls, after it or not at all.
++# Upstream's get_controls gives an unknown device the whole gamecontrollerdb.txt,
++# too big for the one variable ports export it in (E2BIG).
++if [ -f "$controlfolder/mod_Leaf.txt" ]; then
++  source "$controlfolder/mod_Leaf.txt"
++fi

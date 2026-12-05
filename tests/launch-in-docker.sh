@@ -18,6 +18,14 @@ cat > "$fixture/card/Roms/PORTS/Sample Port.sh" <<'PORT'
 [[ "$PWD" = /card/Roms/PORTS && "$1" = 'arg with spaces' ]] || exit 9
 [[ "$LEAF_PM_LAYOUT" = x360 && "$SDL_JOYSTICK_DEVICE" = /card/roster ]] || exit 10
 fbset | grep -q 'geometry 1024 768 1024 768 32' || exit 11
+# Older ports call get_controls before sourcing mod_Leaf.txt, or never source it,
+# then export the mapping: Leaf's one line, not the whole database (E2BIG)
+controlfolder=/opt/tools/PortMaster
+source "$controlfolder/control.txt" > /dev/null
+get_controls
+export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
+[[ "$SDL_GAMECONTROLLERCONFIG" = 060088f3464c*',Leaf Gamepad,a:b0,b:b1,x:b3,y:b2,'* ]] || exit 12
+/bin/true || exit 13
 sleep 30 &
 echo "$!" > /card/child
 exit 23
@@ -50,4 +58,4 @@ docker run --rm --network none --platform linux/arm64 \
         test -f /opt/tools/PortMaster/.leaf-xylem-stamp
         ! grep -E "ld\.so|cannot be preloaded|wrong ELF" /card/logs/portmaster-port.log
     '
-printf '%s\n' "Port execution: /bin/sh routing, first seed, inherited roster, arguments, status, and process-group cleanup passed."
+printf '%s\n' "Port execution: /bin/sh routing, first seed, inherited roster, one controller mapping before mod_Leaf.txt, arguments, status, and process-group cleanup passed."
