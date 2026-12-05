@@ -1,12 +1,19 @@
 SHELL := /bin/bash
 VERSION := 0.1.0
 PLATFORM ?= mlp1
-CATASTROPHE_REF := 40be12539f1c8ff0f4b57c4648de91b88ef820f0
-LOCAL_CAT := ../.worktrees/catastrophe-xylem-battery
-CATASTROPHE_DIR ?= $(if $(wildcard $(LOCAL_CAT)/include/catastrophe.h),$(LOCAL_CAT),build/deps/Catastrophe)
+# Catastrophe on its xylem branch. A clean clone fetches exactly this commit,
+# and fetches again when the pin changes.
+CATASTROPHE_REF := 24ea547c6e96475d23ec3b67b42f68b604fce22a
+CAT_FETCHED := $(CURDIR)/build/deps/Catastrophe
+CATASTROPHE_DIR ?= $(CAT_FETCHED)
 CATASTROPHE_DIR := $(abspath $(CATASTROPHE_DIR))
+ifeq ($(CATASTROPHE_DIR),$(CAT_FETCHED))
+CAT_READY := $(CAT_FETCHED)/.leaf-ref-$(CATASTROPHE_REF)
+else
 CAT_READY := $(CATASTROPHE_DIR)/include/catastrophe.h
-XYLEM_IMAGE ?= $(if $(shell docker image inspect ghcr.io/utility-muffin-research-kitchen/xylem-toolchain:local >/dev/null 2>&1 && echo local),ghcr.io/utility-muffin-research-kitchen/xylem-toolchain:local,ghcr.io/utility-muffin-research-kitchen/xylem-toolchain:main)
+endif
+# The xylem toolchain image by digest (xylem-toolchain README); tags move.
+XYLEM_IMAGE ?= ghcr.io/utility-muffin-research-kitchen/xylem-toolchain@sha256:7d4e3f6114ce568d9af89eea6e5531546e014ca890013632eee77beabb5fd53f
 ARMHF_IMAGE ?= portmaster-xylem-armhf:bookworm
 LEAF_DIR ?= ../Leaf
 SDL_DEPS := sdl2 SDL2_ttf SDL2_image
@@ -19,18 +26,23 @@ PAYLOAD := build/payload/portmaster-payload.tar.gz
 PATCH_FILES := $(wildcard patches/portmaster-gui/*.patch) $(wildcard overlays/*txt overlays/pylibs/harbourmaster/*.py)
 PACKAGE_FILES := $(filter-out %/__pycache__,$(wildcard pak/* pak/scripts/* pak/compat/bin/* pak/res/*)) $(wildcard LICENSES/*) LICENSE
 
-.PHONY: all native package-platform dist-pakrat test test-runtime clean
+.PHONY: all native package-platform dist-pakrat test check-versions check-leaf test-runtime clean
 
 all: native
 native: build/native/bin/portmaster-settings
 
+ifeq ($(CATASTROPHE_DIR),$(CAT_FETCHED))
 $(CAT_READY):
-	@if [ "$(CATASTROPHE_DIR)" != "$(CURDIR)/build/deps/Catastrophe" ]; then \
-		echo "Catastrophe was not found at $(CATASTROPHE_DIR)" >&2; exit 1; fi
-	@mkdir -p "$(CATASTROPHE_DIR)"
-	git -C "$(CATASTROPHE_DIR)" init --quiet
-	git -C "$(CATASTROPHE_DIR)" fetch --quiet --depth=1 https://github.com/Utility-Muffin-Research-Kitchen/Catastrophe.git $(CATASTROPHE_REF)
-	git -C "$(CATASTROPHE_DIR)" checkout --quiet --detach FETCH_HEAD
+	rm -rf "$(CAT_FETCHED)"
+	@mkdir -p "$(CAT_FETCHED)"
+	git -C "$(CAT_FETCHED)" init --quiet
+	git -C "$(CAT_FETCHED)" fetch --quiet --depth=1 https://github.com/Utility-Muffin-Research-Kitchen/Catastrophe.git $(CATASTROPHE_REF)
+	git -C "$(CAT_FETCHED)" checkout --quiet --detach FETCH_HEAD
+	@touch "$@"
+else
+$(CAT_READY):
+	@echo "Catastrophe was not found at $(CATASTROPHE_DIR)" >&2; exit 1
+endif
 
 build/native/bin/portmaster-settings: src/settings.c $(CAT_READY) Makefile
 	@mkdir -p "$(@D)"
@@ -82,7 +94,22 @@ dist/PortMaster.mlp1-xylem.pak.zip dist/PortMaster.rgdsplus-xylem.pak.zip: dist/
 dist-pakrat: dist/PortMaster.mlp1-xylem.pak.zip dist/PortMaster.rgdsplus-xylem.pak.zip
 	@shasum -a 256 $^
 
-test: native $(PAYLOAD)
+check-versions:
+	@python3 -c 'import json, sys; \
+	pak = json.load(open("pak/pak.json"))["pak_version"]; \
+	store = {p["version"] for p in json.load(open("pakrat.json"))["leaf"]["packages"]}; \
+	ok = pak == "$(VERSION)" and store == {"$(VERSION)"}; \
+	print("Versions agree: $(VERSION)" if ok else \
+	      f"Versions disagree: Makefile $(VERSION), pak/pak.json {pak}, pakrat.json {sorted(store)}"); \
+	sys.exit(not ok)'
+
+check-leaf:
+	@if [ ! -f "$(LEAF_DIR)/scripts/validate-logsafe-wrappers.py" ] || \
+	    [ ! -f "$(LEAF_DIR)/scripts/validate-input-roster-policy.py" ]; then \
+		echo "Leaf's validators were not found in $(LEAF_DIR)/scripts. Set LEAF_DIR to a Leaf checkout, for example: make test LEAF_DIR=/path/to/Leaf" >&2; \
+		exit 1; fi
+
+test: check-versions check-leaf native $(PAYLOAD)
 	python3 -B tests/fixtures.py
 	bash tests/weston-compat.sh
 	python3 "$(LEAF_DIR)/scripts/validate-logsafe-wrappers.py" pak
@@ -91,6 +118,7 @@ test: native $(PAYLOAD)
 test-runtime: build/mlp1/package/.assembled
 	bash tests/runtime.sh "$(XYLEM_IMAGE)" "$(ARMHF_IMAGE)"
 	bash tests/launch-in-docker.sh "$(XYLEM_IMAGE)"
+	bash tests/gui-in-docker.sh "$(XYLEM_IMAGE)"
 
 clean:
 	rm -rf build dist
