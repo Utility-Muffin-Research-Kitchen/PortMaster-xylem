@@ -3,6 +3,7 @@
   "id": "org.umrk.portmaster-xylem",
   "name": "PortMaster",
   "summary": "Browse, download, and manage Linux and indie ports on Leaf for xylem.",
+  "description": "Browse, download, and update Linux and indie ports with PortMaster. Press X in Apps for button layout, two-card moves, and maintenance.",
   "author": "UMRK",
   "repo_url": "https://github.com/Utility-Muffin-Research-Kitchen/PortMaster-xylem",
   "categories": ["tools", "ports"],
