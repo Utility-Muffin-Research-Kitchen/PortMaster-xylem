@@ -1,0 +1,131 @@
+--- pylibs/harbourmaster/harbour.py
++++ pylibs/harbourmaster/harbour.py
+@@ -14,10 +14,11 @@
+ from .hm_info import InfoMixin
+ from .hm_ports import PortsMixin
+ from .hm_featured import FeaturedMixin
+ from .hm_install import InstallMixin
+ from .hm_runtimes import RuntimesMixin
++from . import leaf_sources
+ 
+ 
+ class HarbourMaster(InfoMixin, PortsMixin, FeaturedMixin, InstallMixin, RuntimesMixin):
+     """
+     The PortMaster engine. Its methods are spread over the mixins in hm_*.py, grouped by job.
+@@ -85,10 +86,11 @@
+         self.cfg_dir    = tools_dir / "PortMaster" / "config"
+         self.libs_dir   = tools_dir / "PortMaster" / "libs"
+         self.themes_dir = tools_dir / "PortMaster" / "themes"
+         self.ports_dir  = ports_dir
+         self.scripts_dir   = scripts_dir
++        leaf_sources.configure(self)
+         self.cfg_file      = self.cfg_dir / "config.json"
+         self.runtimes_file = self.cfg_dir / "runtimes.json"
+         self.need_restart  = False
+ 
+         ## Why the last install_port failed, for autoinstall's summary.
+--- pylibs/harbourmaster/hm_ports.py
++++ pylibs/harbourmaster/hm_ports.py
+@@ -135,14 +135,18 @@
+         port_info['changed'] = changed
+ 
+         return port_info
+ 
+     def _iter_ports_dir(self):
+-        if self.ports_dir != self.scripts_dir:
+-            yield from self.scripts_dir.iterdir()
+-
+-        yield from self.ports_dir.iterdir()
++        roots = dict.fromkeys((self.scripts_dir, self.ports_dir))
++        for root in roots:
++            yield from (p for p in root.iterdir() if not p.name.startswith('.leaf-move-'))
++
++    def _leaf_port_files(self):
++        for pattern in ('*/*.port.json', '*/port.json'):
++            yield from (p for p in self.ports_dir.glob(pattern)
++                        if not p.parent.name.startswith('.leaf-move-'))
+ 
+     def _ports_dir_exists(self, file_name):
+         if (self.scripts_dir / file_name).exists():
+             return True
+ 
+@@ -171,17 +175,20 @@
+         if is_script:
+             return (self.scripts_dir / file_name)
+ 
+         return (self.ports_dir / file_name)
+ 
++    def load_ports(self):
++        from . import leaf_sources
++        return leaf_sources.load_ports(self)
++
+     @timeit
+-    def load_ports(self):
++    def _leaf_load_one_card(self):
+         """
+         Find all installed ports, because ports can be installed by zips we need to recheck every time.
+         """
+-        port_files = list(self.ports_dir.glob('*/*.port.json')) + list(self.ports_dir.glob('*/port.json'))
+-        port_files.sort()
++        port_files = sorted(self._leaf_port_files())
+ 
+         self.installed_ports = {}
+         self.broken_ports = {}
+         self.unknown_ports = []
+         all_items = {}
+@@ -264,11 +271,11 @@
+ 
+         del port_dirs
+ 
+         if changes:
+             # Reload the port_files list.
+-            port_files = list(self.ports_dir.glob('*/*.port.json')) + list(self.ports_dir.glob('*/port.json'))
++            port_files = list(self._leaf_port_files())
+ 
+ 
+         ## Phase 1: Load all the known ports with port.json files
+         for port_file in port_files:
+             try:
+--- pylibs/harbourmaster/hm_install.py
++++ pylibs/harbourmaster/hm_install.py
+@@ -6,10 +6,11 @@
+ import shutil
+ import subprocess
+ import zipfile
+ from pathlib import Path
+ from harbourmaster.i18n import _
++from . import leaf_sources
+ from loguru import logger
+ from .console import cprint
+ from .config import HM_ACCEPTABLE_NON_BASH_TOP_LEVEL_FILES
+ from .util import HarbourException, add_dict_list_unique, add_list_unique, add_pm_signature, get_dict_list, get_path_fs, hash_file, name_cleaner, runtime_nicename
+ from .info import is_safe_port_item, port_info_load, port_info_merge
+@@ -199,10 +200,14 @@
+         """
+         Installs a port.
+ 
+         We collect a list of top level scripts/directories, this is added to the port.json file.
+         """
++        if not leaf_sources.allow_install(self, download_info['name']):
++            if do_delete:
++                download_info['zip_file'].unlink(missing_ok=True)
++            return 255
+         undo_data = []
+         is_successs = False
+         failure_reason = None
+ 
+         port_nice_name = download_info.get('attr', {}).get('title', download_info['name'])
+@@ -531,10 +536,13 @@
+ 
+         cprint(f"Unable to find a source for <b>{port_name}</b>")
+         return 255
+ 
+     def uninstall_port(self, port_name):
++        return leaf_sources.uninstall(self, port_name)
++
++    def _leaf_uninstall_one_card(self, port_name):
+         port_info = self.installed_ports.get(port_name.casefold(), None)
+         port_loc = self.installed_ports
+ 
+         if port_info is None:
+             port_info = self.broken_ports.get(port_name.casefold(), None)

@@ -1,0 +1,5 @@
+/build/
+/workdir/
+/dist/
+.DS_Store
+__pycache__/

@@ -1,0 +1,71 @@
+#!/bin/bash
+#
+# SPDX-License-Identifier: MIT
+#
+
+## Modular - Leaf
+#
+# A modular file that is sourced for specific script lines required by ports running on Leaf.
+#
+# usage `[ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"`
+#
+# Leaf on xylem: ports run as root, as Wayland clients of Leaf's Weston, which turns and
+# fills the screen. Every pad reaches them through one virtual pad, the Leaf Gamepad, the
+# same on every device.
+
+# Use for Godot 2
+GODOT2_OPTS="-r ${CAT_WINDOW_WIDTH:-${DISPLAY_WIDTH:-960}}x${CAT_WINDOW_HEIGHT:-${DISPLAY_HEIGHT:-720}} -f"
+
+# Use for Godot 3+
+GODOT_OPTS="--resolution ${CAT_WINDOW_WIDTH:-${DISPLAY_WIDTH:-960}}x${CAT_WINDOW_HEIGHT:-${DISPLAY_HEIGHT:-720}} -f"
+
+# The compositor has already turned a portrait panel
+export DISPLAY_ORIENTATION=0
+
+# RetroArch is on PATH, with Leaf's settings
+raloc="/usr/bin"
+raconf=""
+
+# Face buttons as the labels on the device (Leaf's "nintendo" layout) or by position, as
+# you select in PortMaster Settings.
+LEAF_GAMEPAD_GUID="060088f3464c00000100000000010000"
+LEAF_GAMEPAD_REST="back:b8,guide:b10,start:b9,leftstick:b11,rightstick:b12,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,leftx:a0,lefty:a1,rightx:a2,righty:a3,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,platform:Linux,"
+if [ -z "${LEAF_PM_LAYOUT:-}" ] && [ -n "${USERDATA_PATH:-}" ]; then
+    read -r LEAF_PM_LAYOUT 2>/dev/null < "$USERDATA_PATH/portmaster/controller_layout" || true
+fi
+if [ "${LEAF_PM_LAYOUT:-nintendo}" = "x360" ]; then
+    LEAF_GAMEPAD_MAPPING="${LEAF_GAMEPAD_GUID},Leaf Gamepad,a:b0,b:b1,x:b3,y:b2,${LEAF_GAMEPAD_REST}"
+else
+    LEAF_GAMEPAD_MAPPING="${LEAF_GAMEPAD_GUID},Leaf Gamepad,a:b1,b:b0,x:b2,y:b3,${LEAF_GAMEPAD_REST}"
+fi
+
+# Only the one mapping: the generic get_controls gives an unknown device the whole
+# gamecontrollerdb.txt, and once a port exports that in SDL_GAMECONTROLLERCONFIG (472 KB,
+# past the kernel's limit for one variable) nothing can be started any more (E2BIG).
+get_controls() {
+  ANALOGSTICKS="${ANALOG_STICKS:-1}"
+  LOWRES="N"
+  DEVICE="${LEAF_GAMEPAD_GUID}"
+  param_device="leaf"
+
+  export SDL_GAMECONTROLLERCONFIG_FILE="${HOME}/gamecontrollerdb.txt"
+  SDLDBFILE="$SDL_GAMECONTROLLERCONFIG_FILE"
+  printf '%s\n' "$LEAF_GAMEPAD_MAPPING" > "$SDL_GAMECONTROLLERCONFIG_FILE"
+  sdl_controllerconfig="$LEAF_GAMEPAD_MAPPING"
+}
+
+# The pad's own sticks: device_info.txt counts the board's, dead ADC channels included
+for _leaf_input in /sys/class/input/input*; do
+  if [ "$(cat "$_leaf_input/name" 2> /dev/null)" = "Leaf Gamepad" ]; then
+    # the last word's bits 3 and 4: ABS_RX and ABS_RY
+    _leaf_abs="$(cat "$_leaf_input/capabilities/abs" 2> /dev/null)"
+    _leaf_abs="${_leaf_abs##* }"
+    if [[ "$_leaf_abs" =~ ^[0-9a-fA-F]+$ ]] && [ $(( 0x$_leaf_abs & 0x18 )) -eq 24 ]; then
+      export ANALOG_STICKS=2
+    else
+      export ANALOG_STICKS=1
+    fi
+    break
+  fi
+done
+unset _leaf_input _leaf_abs

@@ -1,0 +1,44 @@
+--- pylibs/pugwash/main.py
++++ pylibs/pugwash/main.py
+@@ -1,8 +1,9 @@
+ # SPDX-License-Identifier: MIT
+ #
+ # Startup: argument parsing, logging, and running the GUI or fifo_control.
+ 
++import os
+ import sys
+ from harbourmaster import console
+ import harbourmaster
+ from loguru import logger
+@@ -116,11 +116,12 @@
+             return 0
+ 
+         pm = PortMasterGUI()
+         pm.hm = None
+ 
+-        if not harbourmaster.HM_TESTING and not config['no-check']:
++        if (not harbourmaster.HM_TESTING and not config['no-check']
++                and os.environ.get('LEAF_PM_DISABLE_SELF_UPDATE') != '1'):
+             if portmaster_check_update(pm, config, temp_dir):
+                 pm.quit()
+                 return 0
+ 
+         with pm.enable_cancellable(False):
+--- pylibs/harbourmaster/hm_install.py
++++ pylibs/harbourmaster/hm_install.py
+@@ -79,10 +79,15 @@
+         self.callback.message_box(_("Theme {download_name!r} installed successfully.").format(download_name=download_file.name))
+ 
+         return 0
+ 
+     def _install_portmaster(self, download_file, do_delete=False):
++        if os.environ.get('LEAF_PM_DISABLE_SELF_UPDATE') == '1':
++            self.last_install_error = 'Use Update PortMaster GUI in PortMaster Settings.'
++            if do_delete:
++                download_file.unlink(missing_ok=True)
++            return 255
+         """
+         Installs a new version of PortMaster
+         """
+         logger.info("Installing PortMaster.zip")
+         # if HM_TESTING:

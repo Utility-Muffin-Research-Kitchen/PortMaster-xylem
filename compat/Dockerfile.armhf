@@ -1,0 +1,4 @@
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+RUN apt-get update -qq \
+    && apt-get install -y --no-install-recommends gcc-12=12.2.0-14+deb12u1 libc6-dev=2.36-9+deb12u14 \
+    && rm -rf /var/lib/apt/lists/*

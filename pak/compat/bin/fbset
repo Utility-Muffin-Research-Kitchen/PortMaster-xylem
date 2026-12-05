@@ -1,0 +1,9 @@
+#!/bin/bash
+case "${PLATFORM:-}" in
+    rgdsplus) width=1024 height=768 ;;
+    *) width=960 height=720 ;;
+esac
+[[ "${CAT_WINDOW_WIDTH:-}" =~ ^[1-9][0-9]*$ ]] && width="$CAT_WINDOW_WIDTH"
+[[ "${CAT_WINDOW_HEIGHT:-}" =~ ^[1-9][0-9]*$ ]] && height="$CAT_WINDOW_HEIGHT"
+printf 'mode "%sx%s"\n    geometry %s %s %s %s 32\nendmode\n' \
+    "$width" "$height" "$width" "$height" "$width" "$height"

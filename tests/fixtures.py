@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+PAYLOAD = ROOT / "build/payload"
+BINARY = ROOT / "build/native/bin/portmaster-settings"
+sys.path.insert(0, str(ROOT / "pak/scripts"))
+import maintenance as pm
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        base = ROOT / "build" / "fixtures"
+        base.mkdir(exist_ok=True)
+        self.root = base / self._testMethodName
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.pak = self.root / "pak"
+        shutil.copytree(ROOT / "pak", self.pak, ignore=shutil.ignore_patterns("__pycache__"))
+        for name in ("patches", "overlays"):
+            shutil.copytree(ROOT / name, self.pak / name, ignore=shutil.ignore_patterns("__pycache__"))
+        (self.pak / "bin").mkdir()
+        (self.pak / "bin/portmaster-settings").symlink_to(BINARY)
+        (self.pak / "vendor").mkdir()
+        for source in (PAYLOAD / pm.STAMP, PAYLOAD / "portmaster-payload.tar.gz"):
+            (self.pak / "vendor" / source.name).symlink_to(source)
+        self.primary = self.root / "primary card"
+        self.secondary = self.root / "secondary"
+        for card in (self.primary, self.secondary):
+            (card / "Roms/PORTS").mkdir(parents=True)
+        self.mount_file = self.root / "mounts"
+        self.mount_secondary(True)
+        self.userdata = self.primary / ".userdata/mlp1"
+        self.live = self.userdata / "portmaster/PortMaster"
+        env = patch.dict(os.environ, {
+            "USERDATA_PATH": str(self.userdata), "SDCARD_PATH": str(self.primary),
+            "UMRK_SECONDARY_SDCARD_PATH": str(self.secondary),
+            "LEAF_PM_TEST_MOUNTINFO": str(self.mount_file),
+            "UMRK_DAEMON_SOCKET": str(base / "scan.sock"), "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        package = patch.object(pm, "PAK", self.pak)
+        package.start()
+        self.addCleanup(package.stop)
+
+    def mount_secondary(self, attached):
+        primary = str(self.primary).replace(" ", "\\040")
+        self.mount_file.write_text(f"24 1 8:1 / {primary} rw - exfat /dev/sda1 rw\n" + (
+            f"25 1 8:2 / {self.secondary} rw - ext4 /dev/sda2 rw\n" if attached else ""))
+
+    def call(self, script, *args, check=True):
+        shell = "/bin/bash" if script.startswith("scripts/") else "/bin/sh"
+        return subprocess.run([shell, str(self.pak / script), *args], check=check,
+                              text=True, capture_output=True)
+
+    def cli(self, *args):
+        return self.call("settings.sh", "--cli", *args).stdout
+
+    def port(self, card=None, script_name="A Port.sh", game_name="game"):
+        path = (card or self.primary) / "Roms/PORTS"
+        game = path / game_name
+        game.mkdir()
+        (path / script_name).write_bytes(b"#!/bin/bash\r\nexit 0\r\n")
+        (path / script_name).chmod(0o755)
+        (game / "port.json").write_text(json.dumps({"items": [script_name, game_name]}))
+        (game / "game.dat").write_bytes(b"game data")
+        return path / script_name, game
+
+    def test_seed_fast_upgrade_preserve_and_reset(self):
+        self.call("scripts/ensure-portmaster.sh")
+        stamp = self.live / pm.STAMP
+        expected = (PAYLOAD / pm.STAMP).read_text()
+        self.assertEqual(stamp.read_text(), expected)
+        self.assertFalse((self.live / "pylibs.zip").exists())
+        self.assertTrue((self.live / "pylibs/harbourmaster/leaf_sources.py").is_file())
+        keep = {"libs/godot.squashfs": b"runtime", "config/config.json": b"preferences",
+                "themes/demo": b"theme", "autoinstall/My Port.zip": b"queued"}
+        for name, value in keep.items():
+            path = self.live / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(value)
+        before = stamp.stat().st_mtime_ns
+        timings = []
+        for _ in range(5):
+            start = time.monotonic()
+            result = self.call("scripts/ensure-portmaster.sh")
+            timings.append((time.monotonic() - start) * 1000)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(before, stamp.stat().st_mtime_ns)
+        print(f"  seed fast path median: {sorted(timings)[2]:.1f} ms", flush=True)
+        stamp.write_text("old-pak\n")
+        self.call("scripts/ensure-portmaster.sh")
+        self.assertEqual(stamp.read_text(), expected)
+        stamp.write_text("2026.12.01-0700-" + expected.split("-", 2)[2])
+        (self.live / "custom-code").touch()
+        self.call("scripts/ensure-portmaster.sh")
+        self.assertTrue((self.live / "custom-code").exists(), "opening the pak must not undo an update")
+        self.cli("reset")
+        self.assertEqual(stamp.read_text(), expected)
+        self.assertFalse((self.live / "custom-code").exists())
+        for name, value in keep.items():
+            self.assertEqual((self.live / name).read_bytes(), value)
+
+    def test_failed_update_leaves_existing_install(self):
+        self.call("scripts/ensure-portmaster.sh")
+        stamp = self.live / pm.STAMP
+        original = stamp.read_bytes()
+        with patch.object(pm, "latest_lock", return_value={}), \
+             patch.object(pm, "prepare", side_effect=ValueError("patch drift")):
+            with self.assertRaisesRegex(ValueError, "patch drift"):
+                pm.install(update=True)
+        self.assertEqual(stamp.read_bytes(), original)
+        self.assertFalse((self.live.parent / ".install-work").exists())
+
+    def test_update_real_preparation_preserves_downloaded_runtimes(self):
+        self.call("scripts/ensure-portmaster.sh")
+        runtime = self.live / "libs/keep.squashfs"
+        runtime.touch()
+        release = json.loads((ROOT / "locks/portmaster-gui.lock.json").read_text())
+        release["tag"] = "2026.12.01-0700"
+        def cached_download(lock, archive):
+            shutil.copyfile(ROOT / "build/cache/PortMaster.zip", archive)
+            self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), lock["sha256"])
+        with patch.object(pm, "latest_lock", return_value=release), \
+             patch("prepare_payload.get_archive", side_effect=cached_download):
+            self.assertIn(release["tag"], pm.install(update=True))
+        self.assertTrue(runtime.is_file())
+        self.assertTrue((self.live / pm.STAMP).read_text().startswith(release["tag"] + "-"))
+        self.assertFalse((self.live / "pylibs.zip").exists())
+
+    def test_sync_repairs_cover_and_sends_framed_rescan(self):
+        first, game = self.port()
+        second, _ = self.port(self.secondary, "Other.sh")
+        (game / "data-link").symlink_to("game.dat")
+        (game / "outside-link").symlink_to("../A Port.sh")
+        (game / "loop").symlink_to(".")
+        shutil.copyfile(ROOT / "pak/res/icon.png", game / "screenshot.png")
+        (game / "cover.png").write_bytes(b"invalid image")
+        seen = []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.settimeout(5)
+            sock_path = Path(os.environ["UMRK_DAEMON_SOCKET"])
+            sock_path.unlink(missing_ok=True)
+            self.addCleanup(sock_path.unlink, missing_ok=True)
+            server.bind(str(sock_path))
+            server.listen(1)
+            def daemon():
+                with server.accept()[0] as client, client.makefile("rb") as stream:
+                    size, = struct.unpack("!I", stream.read(4))
+                    seen.append(json.loads(stream.read(size)))
+                    data = b'{"type":"ok","action":"scan-library queued"}'
+                    client.sendall(struct.pack("!I", len(data)) + data)
+            worker = threading.Thread(target=daemon, daemon=True)
+            worker.start()
+            result = self.call("scripts/sync-ports.sh").stdout
+            worker.join(5)
+        self.assertEqual(seen, [{"type": "scan-library"}])
+        self.assertIn("2 ports, 1 covers, 2 launchers repaired, 1 links flattened", result)
+        self.assertIn("Library rescan requested.", result)
+        self.assertNotIn(b"\r", first.read_bytes())
+        self.assertNotIn(b"\r", second.read_bytes())
+        self.assertTrue(first.stat().st_mode & 0o111)
+        self.assertEqual((game / "data-link").read_bytes(), b"game data")
+        self.assertFalse((game / "data-link").is_symlink())
+        self.assertTrue((game / "outside-link").is_symlink())
+        self.assertTrue((game / "loop").is_symlink())
+        self.assertTrue((self.primary / "Images/PORTS/A Port.png").read_bytes().startswith(b"\x89PNG"))
+
+    def test_preferences_and_removed_card(self):
+        self.assertEqual(json.loads(self.cli("status"))["layout"], "nintendo")
+        self.cli("preference", "controller_layout", "x360")
+        self.cli("preference", "install_source", "secondary_sd")
+        self.assertEqual(self.cli("select").strip(), "secondary_sd")
+        self.mount_secondary(False)
+        info = json.loads(self.cli("status"))
+        self.assertFalse(info["second"])
+        self.assertEqual((info["layout"], info["source"]), ("x360", "secondary_sd"))
+        self.assertEqual(self.cli("select").strip(), "primary")
+        self.mount_secondary(True)
+        self.assertEqual(self.cli("select").strip(), "secondary_sd")
+
+    def test_sh_entry_point_rejects_a_non_port_path(self):
+        not_a_port = self.primary / "Roms/not-a-port.sh"
+        not_a_port.touch()
+        result = self.call("launch-port.sh", str(not_a_port), check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Choose a port script on one of your mounted cards.", result.stdout)
+
+    def test_move_file_data_and_artwork(self):
+        script, game = self.port()
+        cover = self.primary / "Images/PORTS/A Port.png"
+        cover.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "pak/res/icon.png", cover)
+        self.assertEqual(json.loads(self.cli("status"))["ports"][0]["source"], "primary")
+        self.assertIn("Port moved", self.cli("move", "primary", script.name))
+        for original in (script, game, cover):
+            self.assertFalse(original.exists())
+            self.assertTrue((self.secondary / original.relative_to(self.primary)).exists())
+        self.assertEqual(json.loads(self.cli("status"))["ports"][0]["source"], "secondary_sd")
+
+    def test_move_rollback_after_promoting_data(self):
+        script, game = self.port()
+        dest_script = self.secondary / script.relative_to(self.primary)
+        original_publish = pm.publish
+        def fail_launcher(src, dst):
+            if dst == dest_script:
+                raise OSError("fixture: destination disappeared")
+            return original_publish(src, dst)
+        with patch.object(pm, "publish", side_effect=fail_launcher):
+            with self.assertRaisesRegex(OSError, "destination disappeared"):
+                pm.move("primary", script.name)
+        self.assertTrue(script.is_file())
+        self.assertEqual((game / "game.dat").read_bytes(), b"game data")
+        for card in (self.primary, self.secondary):
+            self.assertEqual(list((card / "Roms/PORTS").glob(".leaf-move-*")), [])
+        self.assertFalse((self.secondary / game.relative_to(self.primary)).exists())
+
+    def test_move_collision_leaves_both_cards_untouched(self):
+        script, _ = self.port()
+        other, _ = self.port(self.secondary, script.name, "othergame")
+        other.write_bytes(b"another port")
+        result = self.call("settings.sh", "--cli", "move", "primary", script.name, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already has", result.stderr)
+        self.assertTrue(script.is_file())
+        self.assertEqual(other.read_bytes(), b"another port")
+
+    def test_patched_upstream_inventory_and_autoinstall(self):
+        tree = PAYLOAD / "PortMaster"
+        result = subprocess.run([sys.executable, "-B", str(ROOT / "tests/upstream.py"),
+                                 str(self.primary), str(self.secondary)], cwd=self.root,
+                                env={**os.environ, "PYTHONPATH": f"{tree}/pylibs:{tree}/exlibs",
+                                     "LEAF_PM_DISABLE_SELF_UPDATE": "1"}, text=True,
+                                capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

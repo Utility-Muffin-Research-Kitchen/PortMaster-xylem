@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "id": "org.umrk.portmaster-xylem",
+  "name": "PortMaster",
+  "summary": "Browse, download, and manage Linux and indie ports on Leaf for Xylem.",
+  "author": "UMRK",
+  "repo_url": "https://github.com/Utility-Muffin-Research-Kitchen/PortMaster-xylem",
+  "categories": ["tools", "ports"],
+  "leaf": {
+    "packages": [
+      {
+        "platform": "mlp1-xylem",
+        "version": "0.1.0",
+        "min_leaf_version": "0.14.0",
+        "artifact_name": "PortMaster.mlp1-xylem.pak.zip",
+        "install_name": "PortMaster.pak",
+        "runtime_manifest_path": "pak.json",
+        "package_dir": "build/mlp1/package/PortMaster.pak",
+        "build_command": ["make", "dist-pakrat"]
+      },
+      {
+        "platform": "rgdsplus-xylem",
+        "version": "0.1.0",
+        "min_leaf_version": "0.14.0",
+        "artifact_name": "PortMaster.rgdsplus-xylem.pak.zip",
+        "install_name": "PortMaster.pak",
+        "runtime_manifest_path": "pak.json",
+        "package_dir": "build/rgdsplus/package/PortMaster.pak",
+        "build_command": ["make", "dist-pakrat"]
+      }
+    ]
+  }
+}

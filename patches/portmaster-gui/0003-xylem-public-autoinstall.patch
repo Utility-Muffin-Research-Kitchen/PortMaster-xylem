@@ -1,0 +1,44 @@
+--- utils/pm_launch.txt
++++ utils/pm_launch.txt
+@@ -37,11 +37,23 @@
+ }
+ 
+ ## The autoinstall directories, one per line.
+ pm_hook_autoinstall_dirs() {
+   echo "$controlfolder/autoinstall"
+-  echo "/$directory/ports/autoinstall"
++  local AUTOINSTALL_DIR_2="${HM_PORTS_DIR:-/$directory/ports}/autoinstall"
++  if [ "${LEAF_PM_DISABLE_SELF_UPDATE:-}" = 1 ]; then
++    mkdir -p "$AUTOINSTALL_DIR_2" 2>/dev/null
++    if [ ! -e "$AUTOINSTALL_DIR_2/README.txt" ] && [ -d "$AUTOINSTALL_DIR_2" ]; then
++      cat > "$AUTOINSTALL_DIR_2/README.txt" <<'LEAF_README'
++Copy your PortMaster port ZIP files here without extracting them.
++Open PortMaster to install them. ZIP files that fail stay here so you can retry.
++If you use two cards, choose this card under Default Install Card in PortMaster Settings.
++To update PortMaster itself, use Update PortMaster GUI in PortMaster Settings.
++LEAF_README
++    fi
++  fi
++  echo "$AUTOINSTALL_DIR_2"
+ }
+ 
+ ## After the log and splash are up, before autoinstall.
+ pm_hook_pre_launch() {
+   export TERM=linux
+--- pylibs/pugwash/autoinstall.py
++++ pylibs/pugwash/autoinstall.py
+@@ -166,10 +166,14 @@
+     results = []
+ 
+     callback.message(_("Auto-installation"))
+ 
+     for file_name in files['portmaster']:
++        if os.environ.get('LEAF_PM_DISABLE_SELF_UPDATE') == '1':
++            results.append(AutoinstallResult(file_name.name, False,
++                'Skipped. Use Update PortMaster GUI in PortMaster Settings.'))
++            continue
+         result = _install_zip(hm, file_name)
+         if result.ok:
+             file_name.unlink()
+ 
+         results.append(result)
