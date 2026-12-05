@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """PortMaster settings, seeding and two-card maintenance."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 import ctypes
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -25,22 +28,70 @@ STAMP = ".leaf-xylem-stamp"
 PREFS = {"controller_layout": ("nintendo", "x360"),
          "install_source": ("primary", "secondary_sd")}
 EXTS = (".png", ".jpg", ".jpeg")
+MOVE_PREFIX = ".leaf-move-"
+UPDATE_CACHE = ".gui-update"
+
+
+class Interrupted(BaseException):
+    """SIGTERM or SIGHUP, raised so an action rolls back like any failure."""
+
+
+def interrupt(signum, frame):
+    # Rolling back must not be interrupted again.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    raise Interrupted(f"Stopped by signal {signum}.")
+
+
+def say(text):
+    """Print a result. A log that has gone unwritable never fails an action."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+
+
+def note(text):
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except OSError:
+        pass
 
 
 def state_dir():
     return Path(os.environ["USERDATA_PATH"]) / "portmaster"
 
 
+_held = 0
+
+
+@contextmanager
 def lock():
+    """The PortMaster state lock. Reentrant within this process."""
+    global _held
+    if _held:
+        _held += 1
+        try:
+            yield
+        finally:
+            _held -= 1
+        return
     primary = cards().get("primary")
     if primary is None:
         raise OSError("Insert your primary card before changing PortMaster files.")
     primary.check()
     root = state_dir()
     root.mkdir(parents=True, exist_ok=True)
-    stream = (root / ".leaf-pm.lock").open("a")
-    fcntl.flock(stream, fcntl.LOCK_EX)
-    return stream
+    with (root / ".leaf-pm.lock").open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        _held = 1
+        try:
+            yield
+        finally:
+            _held = 0
 
 
 def atomic_write(path, value):
@@ -197,6 +248,49 @@ def extract_bundled(archive, scratch):
                 raise ValueError("Unexpected entry type in the bundled PortMaster payload.")
 
 
+def tag_order(tag):
+    return int(re.sub(r"\D", "", tag))
+
+
+def cached_update(root, bundled_tag):
+    """The online update's lock, kept so a reseed doesn't silently downgrade."""
+    cache = root / UPDATE_CACHE
+    try:
+        release = json.loads((cache / "lock.json").read_text())
+        if (isinstance(release, dict) and TAG.fullmatch(release.get("tag", ""))
+                and tag_order(release["tag"]) > tag_order(bundled_tag)
+                and (cache / "PortMaster.zip").is_file()):
+            return release
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def archive_matches(archive, release):
+    try:
+        if archive.stat().st_size != release["size"]:
+            return False
+        with archive.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest() == release["sha256"]
+    except (OSError, KeyError, TypeError):
+        return False
+
+
+def keep_update(root, scratch, release):
+    cache = root / UPDATE_CACHE
+    work = root / f".gui-update-{uuid.uuid4().hex}"
+    work.mkdir()
+    try:
+        (scratch / "PortMaster.zip").rename(work / "PortMaster.zip")
+        atomic_write(work / "lock.json", json.dumps(release, indent=2).encode())
+        if cache.is_dir():
+            shutil.rmtree(cache)
+        work.rename(cache)
+    finally:
+        if work.is_dir():
+            shutil.rmtree(work)
+
+
 def install(update=False, force=False):
     root = state_dir()
     with lock():
@@ -204,14 +298,32 @@ def install(update=False, force=False):
         stamp = (PAK / "vendor" / STAMP).read_text().strip()
         if not force and not update and compatible_stamp(live, stamp):
             return "Your PortMaster GUI is ready."
+        if force and (root / UPDATE_CACHE).is_dir():
+            shutil.rmtree(root / UPDATE_CACHE)
         scratch = root / ".install-work"
         if scratch.is_dir():
             shutil.rmtree(scratch)
         scratch.mkdir()
+        version = json.loads((PAK / "pak.json").read_text())["pak_version"]
+        kept = None if update or force else cached_update(root, stamp.rsplit("-", 2)[0])
         try:
-            if update:
+            staged = None
+            if kept:
+                # A pak update keeps the GUI the user updated to, with this
+                # pak's adaptations applied to the zip it already checked.
+                try:
+                    if not archive_matches(root / UPDATE_CACHE / "PortMaster.zip", kept):
+                        raise ValueError("the saved PortMaster.zip no longer matches")
+                    staged = prepare(PAK, kept, root / UPDATE_CACHE / "PortMaster.zip", scratch, version)
+                except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                    note(f"Couldn't keep your updated PortMaster GUI ({exc}). Restoring the bundled one.")
+                    shutil.rmtree(scratch)
+                    scratch.mkdir()
+                    staged = kept = None
+            if staged:
+                pass
+            elif update:
                 release = latest_lock()
-                version = json.loads((PAK / "pak.json").read_text())["pak_version"]
                 staged = prepare(PAK, release, scratch / "PortMaster.zip", scratch, version)
             else:
                 extract_bundled(PAK / "vendor/portmaster-payload.tar.gz", scratch)
@@ -236,10 +348,17 @@ def install(update=False, force=False):
                 raise
             if old.exists():
                 shutil.rmtree(old)
+            if update:
+                try:
+                    keep_update(root, scratch, release)
+                except OSError as exc:
+                    note(f"Couldn't save the update for later pak updates: {exc}")
         finally:
             shutil.rmtree(scratch)
     if update:
         return f"Your PortMaster GUI is updated to {release['tag']}."
+    if kept:
+        return f"Your PortMaster GUI {kept['tag']} is ready."
     return "Your bundled PortMaster GUI is ready."
 
 
@@ -289,15 +408,19 @@ def items(data, *keys):
                     yield from (path for value in group if (path := safe_relative(value)))
 
 
-def inventory(card):
+def inventory(card, wanted=None):
     card.check()
     entries = find_names(card.ports)
     directories = {k: p for k, p in entries.items()
                    if p.is_dir() and not p.is_symlink() and k not in ("autoinstall", "portmaster")}
-    declared = metadata_dirs(card.ports)
+    declared = None
     for script in entries.values():
         if not script.is_file() or script.is_symlink() or script.suffix.casefold() != ".sh":
             continue
+        if wanted is not None and not wanted(script):
+            continue
+        if declared is None:
+            declared = metadata_dirs(card.ports)
         names = set()
         info = {}
         siblings = []
@@ -442,18 +565,27 @@ def rescan():
         return False
 
 
-def sync(repair=False):
+def sync(repair=False, since=None):
+    """Repair launchers and add cover art. With since, only for launchers that
+    changed after that time; links are flattened only in Repair."""
     ports = covers = fixed = flattened = 0
+    wanted = None
+    if since is not None:
+        # FAT and exFAT keep times to 2 s; ctime covers files a zip extract
+        # gave an old mtime.
+        def wanted(script):
+            info = script.stat()
+            return max(info.st_mtime, info.st_ctime) >= since - 2
     for card in cards().values():
         seen = set(find_names(card.images))
-        if card.ports.is_dir() and (repair or card.mount[2] == "exfat"):
+        if repair and card.ports.is_dir():
             card.check()
             for entry in find_names(card.ports).values():
                 if (entry.is_dir() and not entry.is_symlink()
                         and entry.name.casefold() not in ("autoinstall", "portmaster")):
                     card.check()
                     flattened += flatten(entry)
-        for script, dirs, info, _ in inventory(card):
+        for script, dirs, info, _ in inventory(card, wanted):
             card.check()
             ports += 1
             raw = script.read_bytes()
@@ -484,7 +616,8 @@ def sync(repair=False):
                 finally:
                     candidate.unlink(missing_ok=True)
     scanned = rescan()
-    return (f"{ports} ports, {covers} covers, {fixed} launchers repaired, {flattened} links flattened. "
+    checked = "changed ports" if since is not None else "ports"
+    return (f"{ports} {checked}, {covers} covers, {fixed} launchers repaired, {flattened} links flattened. "
             + ("Library rescan requested." if scanned else "Your library rescan was unavailable."))
 
 
@@ -512,7 +645,13 @@ def flush_card(card):
         os.close(fd)
 
 
-def listing():
+def status():
+    return {"layout": preference("controller_layout"), "source": preference("install_source"),
+            "second": "secondary_sd" in cards()}
+
+
+def port_listing():
+    """Every launcher with the size of its files, for the Move screen only."""
     attached = cards()
     found = []
     for card in attached.values():
@@ -522,8 +661,18 @@ def listing():
             except (ValueError, OSError):
                 size = None
             found.append({"name": script.name, "source": card.id, "size": size})
-    return {"layout": preference("controller_layout"), "source": preference("install_source"),
-            "second": "secondary_sd" in attached, "ports": found}
+    return {"second": "secondary_sd" in attached, "ports": found}
+
+
+def journal(role, move_id, source, target, originals, destinations):
+    """move.json: which side this is, both cards, and where each slot belongs."""
+    return (json.dumps({
+        "version": 1, "id": move_id, "role": role,
+        "source": source.id, "target": target.id,
+        "slots": [{"slot": index, "original": str(path.relative_to(source.root)),
+                   "destination": str(dest.relative_to(target.root))}
+                  for index, (path, dest) in enumerate(zip(originals, destinations))],
+    }, indent=2) + "\n").encode()
 
 
 def move(source_id, name):
@@ -554,19 +703,16 @@ def move(source_id, name):
         for dest in destinations:
             if dest.name.casefold() in find_names(dest.parent):
                 raise FileExistsError(f"Your destination card already has '{dest.name}'.")
-        move_id = f".leaf-move-{uuid.uuid4().hex}"
+        move_id = f"{MOVE_PREFIX}{uuid.uuid4().hex}"
         incoming, outgoing = target.ports / move_id, source.ports / move_id
         target.ports.mkdir(parents=True, exist_ok=True)
-        incoming.mkdir()
         hidden, promoted = [], []
         retain = False
         try:
-            manifest = json.dumps([
-                {"slot": index, "original": str(path.relative_to(source.root)),
-                 "destination": str(dest.relative_to(target.root))}
-                for index, (path, dest) in enumerate(zip(originals, destinations))
-            ], indent=2)
-            (incoming / "move.json").write_text(manifest)
+            # recover_moves() reads these journals after a crash or power loss.
+            incoming.mkdir()
+            atomic_write(incoming / "move.json",
+                         journal("incoming", move_id, source, target, originals, destinations))
             for index, path in enumerate(originals):
                 source.check()
                 target.check()
@@ -579,7 +725,9 @@ def move(source_id, name):
             flush_card(target)
             source.check()
             outgoing.mkdir()
-            (outgoing / "move.json").write_text(manifest)
+            atomic_write(outgoing / "move.json",
+                         journal("outgoing", move_id, source, target, originals, destinations))
+            flush_card(source)
             # Hide the source launcher first and publish the destination launcher last.
             for index in reversed(range(len(originals))):
                 source.check()
@@ -611,43 +759,173 @@ def move(source_id, name):
             raise
         finally:
             if not retain:
-                for card, stage in ((target, incoming), (source, outgoing)):
+                # The source side first: an incoming journal without its
+                # outgoing twin means the originals are back in place.
+                for card, stage in ((source, outgoing), (target, incoming)):
                     if stage.is_dir() and mounts().get(card.root) == card.mount:
                         shutil.rmtree(stage)
     with lock():
         return "Port moved. " + sync()
 
 
+def read_journal(card, folder):
+    try:
+        data = json.loads((folder / "move.json").read_bytes())
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not (isinstance(data, dict) and data.get("version") == 1 and data.get("id") == folder.name
+            and data.get("role") in ("incoming", "outgoing")
+            and data.get("source") in PREFS["install_source"]
+            and data.get("target") in PREFS["install_source"]
+            and data["source"] != data["target"] and isinstance(data.get("slots"), list)
+            and card.id == data["target" if data["role"] == "incoming" else "source"]):
+        return None
+    return data
+
+
+def journal_slots(data, source, target):
+    slots = []
+    for index, slot in enumerate(data["slots"]):
+        if not isinstance(slot, dict) or slot.get("slot") != index:
+            return None
+        original, destination = safe_relative(slot.get("original")), safe_relative(slot.get("destination"))
+        if not original or not destination:
+            return None
+        original, destination = source.root / original, target.root / destination
+        if (original.parent not in (source.ports, source.images)
+                or destination.parent not in (target.ports, target.images)):
+            return None
+        slots.append((index, original, destination))
+    return slots or None
+
+
+def recover_moves():
+    """Finish or undo a Move that a crash, power loss or kill interrupted.
+
+    The journals' slots say where everything belongs. A Move whose launcher
+    reached the destination is finished; any other is undone."""
+    attached = cards()
+    found, messages = {}, []
+    for card in attached.values():
+        if not card.ports.is_dir():
+            continue
+        card.check()
+        for folder in sorted(card.ports.iterdir()):
+            if not folder.name.startswith(MOVE_PREFIX) or folder.is_symlink() or not folder.is_dir():
+                continue
+            data = read_journal(card, folder)
+            if data is None:
+                # A Move writes its journal before it stages or hides anything.
+                if all(child.name.startswith(".leaf-write-") for child in folder.iterdir()):
+                    shutil.rmtree(folder)
+                else:
+                    note(f"Left {folder} alone: its move.json is missing or doesn't match.")
+                continue
+            found.setdefault(folder.name, {})[data["role"]] = (folder, data)
+    for move_id, sides in found.items():
+        data = (sides.get("outgoing") or sides["incoming"])[1]
+        source, target = attached.get(data["source"]), attached.get(data["target"])
+        slots = journal_slots(data, source, target) if source and target else None
+        if not slots:
+            note(f"An interrupted port move ({move_id}) waits for both of your cards.")
+            continue
+        incoming, outgoing = target.ports / move_id, source.ports / move_id
+        launcher = slots[-1][1].name
+
+        def published(index, destination):
+            return not os.path.lexists(incoming / str(index)) and os.path.lexists(destination)
+
+        try:
+            if "incoming" in sides and all(published(i, d) for i, _, d in slots):
+                for card, folder in ((source, outgoing), (target, incoming)):
+                    if folder.is_dir():
+                        card.check()
+                        shutil.rmtree(folder)
+                messages.append(f"Finished moving {launcher}.")
+            elif "outgoing" in sides:
+                if "incoming" in sides:
+                    for index, _, destination in reversed(slots):
+                        if published(index, destination):
+                            target.check()
+                            destination.rename(incoming / str(index))
+                restored = True
+                for index, original, _ in slots:
+                    stage = outgoing / str(index)
+                    if os.path.lexists(stage):
+                        source.check()
+                        try:
+                            original.parent.mkdir(parents=True, exist_ok=True)
+                            publish(stage, original)
+                        except OSError:
+                            restored = False
+                if not restored:
+                    note(f"Couldn't fully undo the move of {launcher}. Your files are in {move_id}.")
+                    continue
+                for card, folder in ((source, outgoing), (target, incoming)):
+                    if folder.is_dir():
+                        card.check()
+                        shutil.rmtree(folder)
+                messages.append(f"Undid an interrupted move of {launcher}.")
+            elif any(published(i, d) for i, _, d in slots):
+                note(f"Left {incoming} alone: part of {launcher} is on both cards.")
+            else:
+                # Nothing was hidden yet: the originals never left.
+                target.check()
+                shutil.rmtree(incoming)
+        except OSError as exc:
+            note(f"Couldn't recover the move of {launcher}: {exc}")
+    if messages:
+        for card in attached.values():
+            try:
+                flush_card(card)
+            except OSError:
+                pass
+    return messages
+
+
 def main():
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
     command, *args = sys.argv[1:]
-    if command in ("seed", "reset", "update"):
-        print(install(update=command == "update", force=command == "reset"))
-    elif command in ("sync", "repair"):
-        with lock():
-            print(sync(repair=command == "repair"))
-    elif command == "status":
-        print(json.dumps(listing(), ensure_ascii=False))
-    elif command == "preference":
-        key, value = args
-        if key not in PREFS or value not in PREFS[key]:
-            raise ValueError("Invalid PortMaster preference.")
-        with lock():
+    with lock():
+        try:
+            recovered = recover_moves()
+        except OSError as exc:
+            note(f"Couldn't check for interrupted port moves: {exc}")
+            recovered = []
+        if command in ("status", "ports"):
+            result = status() if command == "status" else port_listing()
+            result["notice"] = " ".join(recovered)
+            say(json.dumps(result, ensure_ascii=False))
+            return
+        for message in recovered:
+            note(message)
+        if command in ("seed", "reset", "update"):
+            say(install(update=command == "update", force=command == "reset"))
+        elif command == "sync" and args[:1] == ["--since"] and len(args) == 2:
+            say(sync(since=int(args[1])))
+        elif command in ("sync", "repair") and not args:
+            say(sync(repair=command == "repair"))
+        elif command == "preference":
+            key, value = args
+            if key not in PREFS or value not in PREFS[key]:
+                raise ValueError("Invalid PortMaster preference.")
             atomic_write(state_dir() / key, (value + "\n").encode())
-    elif command == "select":
-        print(selected_card().id)
-    elif command == "cards":
-        print(":".join(cards()))
-    elif command == "validate-port":
-        print(launch_path(args[0]))
-    elif command == "move":
-        print(move(*args))
-    else:
-        raise ValueError("Unknown PortMaster settings action.")
+        elif command == "select":
+            say(selected_card().id)
+        elif command == "cards":
+            say(":".join(cards()))
+        elif command == "validate-port":
+            say(launch_path(args[0]))
+        elif command == "move":
+            say(move(*args))
+        else:
+            raise ValueError("Unknown PortMaster settings action.")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError,
-            tarfile.TarError, zipfile.BadZipFile) as exc:
+            tarfile.TarError, zipfile.BadZipFile, Interrupted) as exc:
         sys.exit(str(exc))

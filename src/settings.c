@@ -1,9 +1,11 @@
+#define _GNU_SOURCE
 #include <strings.h>
 #define CAT_IMPLEMENTATION
 #include "catastrophe.h"
 #include "cJSON.h"
 
 #include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,13 +19,26 @@ static const char *const menu[] = {
     "Sync Artwork & Rescan Library", "Repair Manual Port Drops"
 };
 
+enum job_kind { JOB_STATUS, JOB_PORTS, JOB_ACTION };
+
 struct job {
     pid_t pid;
     int fd;
     char *output;
     size_t len, cap;
-    bool catalog;
+    enum job_kind kind;
+    bool stopping;
 };
+
+/* Leaf stops an app with SIGTERM. A running action gets it too, so a Move
+ * rolls back instead of being cut off. */
+static volatile sig_atomic_t stop_requested;
+
+static void on_stop(int sig)
+{
+    (void)sig;
+    stop_requested = 1;
+}
 
 static const cJSON *field(const cJSON *object, const char *name)
 {
@@ -48,10 +63,25 @@ static void worker_args(char *args[], char *script, const char *action,
     args[n] = NULL;
 }
 
+static bool open_pipe(int pipefd[2])
+{
+#ifdef __linux__
+    return pipe2(pipefd, O_CLOEXEC) == 0;
+#else
+    if (pipe(pipefd) < 0) return false;
+    if (fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(pipefd[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+    return true;
+#endif
+}
+
 static bool start(struct job *job, char *script, const char *action, const char *a, const char *b)
 {
     int pipefd[2];
-    if (pipe(pipefd) < 0) return false;
+    if (!open_pipe(pipefd)) return false;
     if (fcntl(pipefd[0], F_SETFL, O_NONBLOCK) < 0) {
         close(pipefd[0]);
         close(pipefd[1]);
@@ -62,10 +92,9 @@ static bool start(struct job *job, char *script, const char *action, const char 
     posix_spawn_file_actions_t actions;
     int err = posix_spawn_file_actions_init(&actions);
     if (!err) {
-        err = posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-        if (!err) err = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+        /* dup2 clears close-on-exec on the worker's stdout and stderr only. */
+        err = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
         if (!err) err = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
-        if (!err) err = posix_spawn_file_actions_addclose(&actions, pipefd[1]);
         if (!err) err = posix_spawnp(&job->pid, args[0], &actions, NULL, args, environ);
         posix_spawn_file_actions_destroy(&actions);
     }
@@ -77,10 +106,23 @@ static bool start(struct job *job, char *script, const char *action, const char 
     }
     job->fd = pipefd[0];
     cat_set_idle_wake_fd(job->fd);
-    job->catalog = strcmp(action, "status") == 0;
+    job->kind = strcmp(action, "status") == 0 ? JOB_STATUS
+              : strcmp(action, "ports") == 0 ? JOB_PORTS : JOB_ACTION;
+    job->stopping = false;
     job->len = 0;
     if (job->output) job->output[0] = '\0';
     return true;
+}
+
+/* Stop a read-only job (status or ports) at once; it changes nothing. */
+static void cancel(struct job *job)
+{
+    if (!job->pid) return;
+    kill(job->pid, SIGTERM);
+    while (waitpid(job->pid, NULL, 0) < 0 && errno == EINTR) {}
+    cat_set_idle_wake_fd(-1);
+    close(job->fd);
+    job->pid = 0;
 }
 
 static void output_read(struct job *job)
@@ -118,7 +160,8 @@ static bool finish(struct job *job, int *result)
     return true;
 }
 
-static void draw(cJSON *catalog, bool moving, int selected, const char *message, bool busy)
+static void draw(cJSON *catalog, cJSON *listing, bool moving, int selected, const char *message,
+                 bool busy, bool cancellable)
 {
     cat_theme *theme = cat_get_theme();
     TTF_Font *title = cat_get_font(CAT_FONT_EXTRA_LARGE);
@@ -127,7 +170,7 @@ static void draw(cJSON *catalog, bool moving, int selected, const char *message,
     int w = cat_get_screen_width(), h = cat_get_screen_height();
     int margin = w / 18, top = h * 16 / 100, row_h = h * 9 / 100;
     int width = w - 2 * margin, baseline = top + 7 * row_h;
-    const cJSON *ports = field(catalog, "ports");
+    const cJSON *ports = field(listing, "ports");
     int count = moving ? cJSON_GetArraySize(ports) : MENU_COUNT;
     int first = selected / 7 * 7;
     bool second = cJSON_IsTrue(field(catalog, "second"));
@@ -170,13 +213,21 @@ static void draw(cJSON *catalog, bool moving, int selected, const char *message,
                           y + (row_h - TTF_FontHeight(small)) / 2, fg);
     }
     if (moving && !count)
-        cat_draw_text(body, "You don't have any port launchers on your mounted cards.",
-                      margin, top, theme->text);
+        cat_draw_text(body, listing ? "You don't have any port launchers on your mounted cards."
+                                    : "Reading your ports...", margin, top, theme->text);
     cat_draw_text_wrapped(small, message, margin, baseline + h / 65, width,
                           theme->emphasis, CAT_ALIGN_LEFT);
-    cat_draw_text(small, busy ? "Please wait" : moving ? "A  Move     B  Back" : "A  Select     B  Exit",
-                  margin, h - h / 16, theme->hint);
+    const char *hint = busy ? (cancellable ? (moving ? "Please wait     B  Back" : "Please wait     B  Exit")
+                                           : "Please wait")
+                     : moving ? "A  Move     B  Back" : "A  Select     B  Exit";
+    cat_draw_text(small, hint, margin, h - h / 16, theme->hint);
     cat_present();
+}
+
+static void show_notice(cJSON *doc, char *message, size_t size)
+{
+    const char *notice = text(doc, "notice");
+    if (*notice) snprintf(message, size, "%s", notice);
 }
 
 static int gui(const char *pak, char *script)
@@ -186,8 +237,12 @@ static int gui(const char *pak, char *script)
     cat_config cfg = {.window_title = "PortMaster Settings", .disable_background = true,
                       .font_path = access(font, R_OK) == 0 ? font : NULL};
     if (cat_init(&cfg) != 0) return 1;
+    struct sigaction stop = {.sa_handler = on_stop};
+    sigemptyset(&stop.sa_mask);
+    sigaction(SIGTERM, &stop, NULL);
+    sigaction(SIGHUP, &stop, NULL);
     cat_activate_window();
-    cJSON *catalog = NULL;
+    cJSON *catalog = NULL, *listing = NULL;
     struct job job = {0};
     char message[768] = "Reading your cards...";
     bool moving = false, running = true;
@@ -196,32 +251,66 @@ static int gui(const char *pak, char *script)
         snprintf(message, sizeof(message), "Couldn't open your PortMaster settings.");
     }
     while (running) {
+        if (stop_requested) {
+            if (!job.pid) {
+                running = false;
+            } else if (job.kind != JOB_ACTION) {
+                cancel(&job);
+                running = false;
+            } else if (!job.stopping) {
+                /* The worker rolls back and exits; quit once it has. */
+                kill(job.pid, SIGTERM);
+                job.stopping = true;
+                snprintf(message, sizeof(message), "Stopping safely...");
+            }
+        }
         int result;
         if (finish(&job, &result)) {
-            if (job.catalog && result == 0) {
+            if (job.stopping) {
+                running = false;
+            } else if (job.kind != JOB_ACTION && result == 0) {
                 cJSON *next = cJSON_Parse(job.output ? job.output : "");
                 if (cJSON_IsObject(next)) {
-                    cJSON_Delete(catalog);
-                    catalog = next;
                     if (strcmp(message, "Reading your cards...") == 0) message[0] = '\0';
-                    int count = cJSON_GetArraySize(field(catalog, "ports"));
-                    if (moving && selected >= count) selected = count > 0 ? count - 1 : 0;
+                    show_notice(next, message, sizeof(message));
+                    if (job.kind == JOB_STATUS) {
+                        cJSON_Delete(catalog);
+                        catalog = next;
+                    } else {
+                        cJSON_Delete(listing);
+                        listing = next;
+                        cJSON *second = cJSON_GetObjectItemCaseSensitive(catalog, "second");
+                        if (cJSON_IsBool(second))
+                            second->type = cJSON_IsTrue(field(listing, "second")) ? cJSON_True : cJSON_False;
+                        int count = cJSON_GetArraySize(field(listing, "ports"));
+                        if (selected >= count) selected = count > 0 ? count - 1 : 0;
+                    }
                 } else {
                     cJSON_Delete(next);
                     snprintf(message, sizeof(message), "Couldn't read your card list.");
                 }
+            } else if (job.kind != JOB_ACTION) {
+                snprintf(message, sizeof(message), "Couldn't read your card list.");
             } else {
                 snprintf(message, sizeof(message), "%s", job.len ? job.output :
                          result ? "Couldn't complete that action." : "Your preference was saved.");
                 message[strcspn(message, "\r\n")] = '\0';
-                if (result == 0 && !job.catalog && !start(&job, script, "status", NULL, NULL))
+                if (result == 0 && !start(&job, script, moving ? "ports" : "status", NULL, NULL))
                     snprintf(message, sizeof(message), "Couldn't refresh your card list.");
             }
         }
         cat_input_event event;
-        while (cat_poll_input(&event)) {
-            if (!event.pressed || job.pid) continue;
-            if (event.button == CAT_BTN_B || event.button == CAT_BTN_QUIT) {
+        while (running && cat_poll_input(&event)) {
+            if (!event.pressed) continue;
+            bool back = event.button == CAT_BTN_B || event.button == CAT_BTN_QUIT;
+            if (job.pid) {
+                /* B leaves a screen that is still reading, never an action:
+                 * a Move, an update or a repair runs to the end. */
+                if (!back || job.kind == JOB_ACTION) continue;
+                cancel(&job);
+                if (job.kind == JOB_STATUS && !catalog) message[0] = '\0';
+            }
+            if (back) {
                 if (moving && event.button == CAT_BTN_B) {
                     moving = false;
                     selected = MOVE;
@@ -229,7 +318,7 @@ static int gui(const char *pak, char *script)
                 } else running = false;
                 continue;
             }
-            const cJSON *ports = field(catalog, "ports");
+            const cJSON *ports = field(listing, "ports");
             int count = moving ? cJSON_GetArraySize(ports) : MENU_COUNT;
             if (count && event.button == CAT_BTN_UP) selected = (selected + count - 1) % count;
             if (count && event.button == CAT_BTN_DOWN) selected = (selected + 1) % count;
@@ -247,6 +336,8 @@ static int gui(const char *pak, char *script)
                 const cJSON *port = cJSON_GetArrayItem(ports, selected);
                 action = "move"; a = text(port, "source"); b = text(port, "name");
                 progress = "Moving your port. Keep both cards inserted.";
+            } else if (!catalog && selected <= CARD) {
+                continue;
             } else if (selected == LAYOUT) {
                 action = "preference"; a = "controller_layout";
                 b = strcmp(text(catalog, "layout"), "x360") == 0 ? "nintendo" : "x360";
@@ -256,7 +347,11 @@ static int gui(const char *pak, char *script)
             } else if (selected == MOVE) {
                 moving = true;
                 selected = 0;
+                cJSON_Delete(listing);
+                listing = NULL;
                 snprintf(message, sizeof(message), "%s", second ? "" : "Your second card isn't inserted.");
+                if (!start(&job, script, "ports", NULL, NULL))
+                    snprintf(message, sizeof(message), "Couldn't read your ports.");
             } else if (selected == UPDATE) {
                 action = "update";
                 progress = "Downloading and checking the latest PortMaster GUI...";
@@ -271,10 +366,13 @@ static int gui(const char *pak, char *script)
                 snprintf(message, sizeof(message), "%s", start(&job, script, action, a, b)
                          ? progress : "Couldn't start that action.");
         }
-        draw(catalog, moving, selected, message, job.pid != 0);
+        draw(catalog, listing, moving, selected, message, job.pid != 0,
+             job.pid != 0 && job.kind != JOB_ACTION);
         SDL_Delay(16);
     }
+    if (job.pid) cancel(&job);
     cJSON_Delete(catalog);
+    cJSON_Delete(listing);
     free(job.output);
     cat_quit();
     return 0;

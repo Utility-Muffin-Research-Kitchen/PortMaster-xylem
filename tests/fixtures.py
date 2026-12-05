@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -43,12 +44,18 @@ class Fixture(unittest.TestCase):
             (card / "Roms/PORTS").mkdir(parents=True)
         self.mount_file = self.root / "mounts"
         self.mount_secondary(True)
+        self.xylem = self.root / "xylem"
+        for name in ("etc/gg/board", "usr/bin/pm-floor", "usr/share/portmaster-floor/env"):
+            (self.xylem / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.xylem / name).write_text("mlp1\n")
+        (self.xylem / "usr/bin/pm-floor").chmod(0o755)
         self.userdata = self.primary / ".userdata/mlp1"
         self.live = self.userdata / "portmaster/PortMaster"
         env = patch.dict(os.environ, {
             "USERDATA_PATH": str(self.userdata), "SDCARD_PATH": str(self.primary),
             "UMRK_SECONDARY_SDCARD_PATH": str(self.secondary),
             "LEAF_PM_TEST_MOUNTINFO": str(self.mount_file),
+            "LEAF_PM_TEST_ROOT": str(self.xylem),
             "UMRK_DAEMON_SOCKET": str(base / "scan.sock"), "PYTHONDONTWRITEBYTECODE": "1",
         })
         env.start()
@@ -188,11 +195,13 @@ class Fixture(unittest.TestCase):
             result = self.call("scripts/sync-ports.sh").stdout
             worker.join(5)
         self.assertEqual(seen, [{"type": "scan-library"}])
-        self.assertIn("2 ports, 1 covers, 2 launchers repaired, 1 links flattened", result)
+        self.assertIn("2 ports, 1 covers, 2 launchers repaired, 0 links flattened", result)
         self.assertIn("Library rescan requested.", result)
         self.assertNotIn(b"\r", first.read_bytes())
         self.assertNotIn(b"\r", second.read_bytes())
         self.assertTrue(first.stat().st_mode & 0o111)
+        self.assertTrue((game / "data-link").is_symlink(), "only Repair walks port folders")
+        self.assertIn("1 links flattened", self.cli("repair"))
         self.assertEqual((game / "data-link").read_bytes(), b"game data")
         self.assertFalse((game / "data-link").is_symlink())
         self.assertTrue((game / "outside-link").is_symlink())
@@ -224,12 +233,16 @@ class Fixture(unittest.TestCase):
         cover = self.primary / "Images/PORTS/A Port.png"
         cover.parent.mkdir(parents=True)
         shutil.copyfile(ROOT / "pak/res/icon.png", cover)
-        self.assertEqual(json.loads(self.cli("status"))["ports"][0]["source"], "primary")
+        self.assertNotIn("ports", json.loads(self.cli("status")), "sizes only for the Move screen")
+        listed = json.loads(self.cli("ports"))
+        self.assertTrue(listed["second"])
+        self.assertEqual(listed["ports"][0]["source"], "primary")
+        self.assertEqual(listed["ports"][0]["size"], script.stat().st_size + 9 + (game / "port.json").stat().st_size)
         self.assertIn("Port moved", self.cli("move", "primary", script.name))
         for original in (script, game, cover):
             self.assertFalse(original.exists())
             self.assertTrue((self.secondary / original.relative_to(self.primary)).exists())
-        self.assertEqual(json.loads(self.cli("status"))["ports"][0]["source"], "secondary_sd")
+        self.assertEqual(json.loads(self.cli("ports"))["ports"][0]["source"], "secondary_sd")
 
     def test_move_rollback_after_promoting_data(self):
         script, game = self.port()
@@ -266,6 +279,136 @@ class Fixture(unittest.TestCase):
                                      "LEAF_PM_DISABLE_SELF_UPDATE": "1"}, text=True,
                                 capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_entry_points_refuse_outside_xylem_before_writing(self):
+        (self.xylem / "etc/gg/board").unlink()
+        for script, args in (("launch.sh", ()), ("launch-port.sh", (str(self.port()[0]),)),
+                             ("settings.sh", ("--cli", "status"))):
+            with self.subTest(script=script):
+                result = self.call(script, *args, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("runs only on Leaf on xylem", result.stdout + result.stderr)
+                self.assertFalse(self.userdata.exists(), f"{script} wrote before its guard")
+
+    def test_exit_sync_touches_only_launchers_changed_during_the_gui(self):
+        old, _ = self.port()
+        # Leaf passes whole seconds and FAT keeps 2 s: allow for both.
+        time.sleep(3.2)
+        since = int(time.time())
+        new, _ = self.port(script_name="New Port.sh", game_name="newgame")
+        result = self.call("scripts/sync-ports.sh", "sync", "--since", str(since)).stdout
+        self.assertIn("1 changed ports", result)
+        self.assertIn(b"\r", old.read_bytes())
+        self.assertNotIn(b"\r", new.read_bytes())
+
+    def test_online_update_survives_a_pak_reseed(self):
+        self.call("scripts/ensure-portmaster.sh")
+        release = json.loads((ROOT / "locks/portmaster-gui.lock.json").read_text())
+        release["tag"] = "2026.12.01-0700"
+        def cached_download(lock, archive):
+            if not archive.is_file():
+                shutil.copyfile(ROOT / "build/cache/PortMaster.zip", archive)
+        with patch.object(pm, "latest_lock", return_value=release), \
+             patch("prepare_payload.get_archive", side_effect=cached_download):
+            pm.install(update=True)
+        self.assertTrue((self.live.parent / pm.UPDATE_CACHE / "PortMaster.zip").is_file())
+        # A new pak version: the stamp suffix changes and the seed runs again.
+        pakjson = self.pak / "pak.json"
+        version = json.loads(pakjson.read_text())["pak_version"]
+        newer = version + ".1"
+        pakjson.unlink()
+        pakjson.write_text(json.dumps({"pak_version": newer}))
+        vendor = self.pak / "vendor" / pm.STAMP
+        original = vendor.read_text()
+        vendor.unlink()
+        vendor.write_text(original.replace(f"-{version}-", f"-{newer}-"))
+        (self.live / pm.STAMP).write_text(release["tag"] + f"-{version}-old\n")
+        with patch("prepare_payload.get_archive", side_effect=cached_download):
+            self.assertIn(release["tag"], pm.install())
+        self.assertTrue((self.live / pm.STAMP).read_text().startswith(f"{release['tag']}-{newer}-"))
+        vendor.write_text(original)
+        pm.install(force=True)
+        self.assertFalse((self.live.parent / pm.UPDATE_CACHE).exists())
+        self.assertEqual((self.live / pm.STAMP).read_text(), original)
+
+    def test_sigterm_during_move_rolls_back(self):
+        script, game = self.port()
+        original_publish = pm.publish
+        def term_then_publish(src, dst):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return original_publish(src, dst)
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(sig, h) for sig, h in handlers.items()])
+        for sig in handlers:
+            signal.signal(sig, pm.interrupt)
+        with patch.object(pm, "publish", side_effect=term_then_publish):
+            with self.assertRaises(pm.Interrupted):
+                pm.move("primary", script.name)
+        self.assertTrue(script.is_file())
+        self.assertEqual((game / "game.dat").read_bytes(), b"game data")
+        self.assertFalse((self.secondary / "Roms/PORTS/game").exists())
+        for card in (self.primary, self.secondary):
+            self.assertEqual(list((card / "Roms/PORTS").glob(".leaf-move-*")), [])
+
+    def crash_move(self, point):
+        """Kill a Move outright at a point, as a power cut would."""
+        code = f"""
+import os, shutil, sys
+from pathlib import Path
+sys.path.insert(0, {str(self.pak / "scripts")!r})
+import maintenance as pm
+pm.PAK = Path({str(self.pak)!r})
+point = {point!r}
+calls = {{"publish": 0, "flush": 0}}
+real_publish, real_copy2 = pm.publish, shutil.copy2
+def publish(src, dst):
+    calls["publish"] += 1
+    if (point, calls["publish"]) in (("hidden", 1), ("data", 2)):
+        os._exit(9)
+    return real_publish(src, dst)
+def flush(card):
+    calls["flush"] += 1
+    if point == "done" and calls["flush"] == 3:
+        os._exit(9)
+def copy2(src, dst, **kwargs):
+    if point == "stage":
+        os._exit(9)
+    return real_copy2(src, dst, **kwargs)
+pm.publish, pm.flush_card, shutil.copy2 = publish, flush, copy2
+pm.move("primary", "A Port.sh")
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 9, result.stderr)
+
+    def staged(self):
+        return [p for card in (self.primary, self.secondary)
+                for p in (card / "Roms/PORTS").glob(".leaf-move-*")]
+
+    def test_interrupted_move_recovers_at_next_action(self):
+        for point, finished in (("stage", False), ("hidden", False), ("data", False), ("done", True)):
+            with self.subTest(point=point):
+                script, game = self.port()
+                self.crash_move(point)
+                self.assertTrue(self.staged())
+                if point != "stage":
+                    self.assertFalse(script.exists(), "the launcher is hidden mid-move")
+                    # The second card is away: recovery waits for it.
+                    self.mount_secondary(False)
+                    self.cli("status")
+                    self.assertTrue(self.staged())
+                    self.mount_secondary(True)
+                notice = json.loads(self.cli("status"))["notice"]
+                self.assertEqual(self.staged(), [])
+                here, there = (self.secondary, self.primary) if finished else (self.primary, self.secondary)
+                self.assertTrue((here / "Roms/PORTS/A Port.sh").is_file())
+                self.assertEqual((here / "Roms/PORTS/game/game.dat").read_bytes(), b"game data")
+                self.assertFalse((there / "Roms/PORTS/A Port.sh").exists())
+                self.assertFalse((there / "Roms/PORTS/game").exists())
+                if point != "stage":
+                    self.assertIn("Finished moving" if finished else "Undid an interrupted move", notice)
+                for card in (self.primary, self.secondary):
+                    shutil.rmtree(card / "Roms/PORTS")
+                    (card / "Roms/PORTS").mkdir()
 
 
 if __name__ == "__main__":

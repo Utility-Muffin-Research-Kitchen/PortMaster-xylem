@@ -13,7 +13,7 @@ from urllib.request import HTTPRedirectHandler, build_opener
 import zipfile
 
 RELEASE_API = "https://api.github.com/repos/PortsMaster/PortMaster-GUI/releases/latest"
-LATEST_ZIP = "https://github.com/PortsMaster/PortMaster-GUI/releases/latest/download/PortMaster.zip"
+TAG_ZIP = "https://github.com/PortsMaster/PortMaster-GUI/releases/download/{tag}/PortMaster.zip"
 TAG = re.compile(r"\d{4}[.-]\d{2}[.-]\d{2}-\d{4}")
 
 
@@ -28,7 +28,7 @@ def download(url, destination=None, max_size=2_000_000):
             "--retry", "2", *options, url,
         ])
     except FileNotFoundError:
-        # Xylem supplies Python's TLS support even without the curl CLI.
+        # xylem supplies Python's TLS support even without the curl CLI.
         class HTTPSOnly(HTTPRedirectHandler):
             def redirect_request(self, request, fp, code, msg, headers, newurl):
                 if urlsplit(newurl).scheme != "https":
@@ -57,8 +57,12 @@ def latest_lock():
     assets = [a for a in data["assets"] if a["name"] == "PortMaster.zip"]
     if data["draft"] or data["prerelease"] or len(assets) != 1:
         raise ValueError("No stable PortMaster.zip release was found.")
-    asset = assets[0]
-    return dict(tag=data["tag_name"], url=LATEST_ZIP, size=asset["size"],
+    asset, tag = assets[0], data["tag_name"]
+    if not isinstance(tag, str) or not TAG.fullmatch(tag):
+        raise ValueError("PortMaster release details failed validation.")
+    # The tag's own asset: "latest" could move between this lookup and the
+    # download, and its hash would then fail.
+    return dict(tag=tag, url=TAG_ZIP.format(tag=tag), size=asset["size"],
                 sha256=(asset.get("digest") or "").removeprefix("sha256:"))
 
 
