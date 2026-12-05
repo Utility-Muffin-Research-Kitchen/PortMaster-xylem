@@ -62,7 +62,7 @@ build/compat/armhf/libpwm-guard.so: compat/pwm-guard.c build/compat/.armhf-toolc
 	@mkdir -p "$(@D)"
 	$(AT) sh -ec 'gcc-12 $(C_FLAGS) -shared -fPIC -Wl,-soname,libpwm-guard.so -o "$@" "$<" -ldl; strip "$@"'
 
-build/mlp1/package/.assembled build/rgdsplus/package/.assembled: build/%/package/.assembled: build/%/bin/portmaster-settings $(PAYLOAD) $(PACKAGE_FILES) $(PATCH_FILES) build/compat/aarch64/libpwm-guard.so build/compat/armhf/libpwm-guard.so Makefile
+build/mlp1/package/.assembled build/rgdsplus/package/.assembled: build/%/package/.assembled: build/%/bin/portmaster-settings $(PAYLOAD) $(PACKAGE_FILES) $(PATCH_FILES) build/compat/aarch64/libpwm-guard.so build/compat/armhf/libpwm-guard.so scripts/package-platform.sh Makefile
 	bash scripts/package-platform.sh "$*" "$(CATASTROPHE_DIR)"
 	@touch "$@"
 
@@ -84,6 +84,7 @@ dist-pakrat: dist/PortMaster.mlp1-xylem.pak.zip dist/PortMaster.rgdsplus-xylem.p
 
 test: native $(PAYLOAD)
 	python3 -B tests/fixtures.py
+	bash tests/weston-compat.sh
 	python3 "$(LEAF_DIR)/scripts/validate-logsafe-wrappers.py" pak
 	python3 "$(LEAF_DIR)/scripts/validate-input-roster-policy.py" pak
 

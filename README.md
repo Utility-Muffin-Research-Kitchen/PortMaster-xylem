@@ -42,7 +42,8 @@ toolchain. A clean checkout fetches pinned Catastrophe if the workspace
 worktree is absent.
 
 Run `make test` with native SDL2, SDL2_ttf, SDL2_image, pkg-config, and the
-Leaf validator checkout (`LEAF_DIR`). Run `make test-runtime` to check both
+Leaf validator checkout (`LEAF_DIR`) to check pak behavior and Westonpack
+launch compatibility. Run `make test-runtime` to check both
 PWM guard ABIs and the input hotplug binder in Docker. These tests do not
 require a handheld.
 

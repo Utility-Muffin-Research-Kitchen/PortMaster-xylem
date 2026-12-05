@@ -5,23 +5,24 @@ mkdir -p build/runtime
 xylem_image="$1"
 armhf_image="$2"
 common=(--rm -v "$PWD:/src" -w /src)
+preload='/src/build/mlp1/package/PortMaster.pak/compat/$PLATFORM/libpwm-guard.so'
 
-docker run "${common[@]}" --platform linux/arm64 "$xylem_image" bash -ec '
+docker run "${common[@]}" --platform linux/arm64 -e "TEST_PRELOAD=$preload" "$xylem_image" bash -ec '
     "$CC" -Wall -Wextra tests/preload.c -o build/runtime/preload64 -ldl
-    LD_LIBRARY_PATH="/src/build/compat/aarch64:/src/build/compat/armhf:$SYSROOT/lib:$SYSROOT/usr/lib" \
-    LD_PRELOAD=libpwm-guard.so "$SYSROOT/lib/ld-linux-aarch64.so.1" \
+    LD_LIBRARY_PATH="/nonexistent:$SYSROOT/lib:$SYSROOT/usr/lib" \
+    LD_PRELOAD="$TEST_PRELOAD" "$SYSROOT/lib/ld-linux-aarch64.so.1" \
         build/runtime/preload64 "/aarch64/"' > build/runtime/arm64.log 2>&1 ||
     { cat build/runtime/arm64.log >&2; exit 1; }
-docker run "${common[@]}" --platform linux/arm/v7 "$armhf_image" bash -ec '
+docker run "${common[@]}" --platform linux/arm/v7 -e "TEST_PRELOAD=$preload" "$armhf_image" bash -ec '
     gcc-12 -Wall -Wextra tests/preload.c -o build/runtime/preload32 -ldl
-    LD_LIBRARY_PATH="/src/build/compat/aarch64:/src/build/compat/armhf" \
-    LD_PRELOAD=libpwm-guard.so build/runtime/preload32 "/armhf/"' > build/runtime/armhf.log 2>&1 ||
+    LD_LIBRARY_PATH=/nonexistent LD_PRELOAD="$TEST_PRELOAD" \
+        build/runtime/preload32 "/v8l/"' > build/runtime/armhf.log 2>&1 ||
     { cat build/runtime/armhf.log >&2; exit 1; }
 if grep -Ei 'ld\.so|wrong ELF|preload.*ignored' build/runtime/{arm64,armhf}.log; then
     exit 1
 fi
-grep -h '/src/build/compat/.*libpwm-guard.so$' build/runtime/{arm64,armhf}.log
-printf '%s\n' "Both loaders selected their own PWM guard from the same search path without loader warnings."
+grep -h '/compat/.*libpwm-guard.so$' build/runtime/{arm64,armhf}.log
+printf '%s\n' "Both loaders selected their own PWM guard without relying on LD_LIBRARY_PATH."
 
 docker run "${common[@]}" --platform linux/arm64 --cap-add MKNOD \
     --device-cgroup-rule 'c 1:3 m' --tmpfs /src/build/input-fixture:mode=0755 \

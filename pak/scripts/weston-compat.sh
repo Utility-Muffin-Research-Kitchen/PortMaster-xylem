@@ -1,36 +1,84 @@
 #!/bin/bash
-# BASH_ENV is scoped to the port process group. A direct shell invocation of
-# Westonpack (including the 32-bit shim) reaches this before the wrapper runs.
+# westonwrap32.sh delegates to this same Westonpack launcher with WP_32BIT=1.
 if [[ "${0##*/}" = westonwrap.sh && "${LEAF_DISPLAY_SERVER:-}" = wayland &&
-      -n "${WAYLAND_DISPLAY:-}" && -r "$0" ]]; then
-    _leaf_wp_hash="$(sha256sum -- "$0")"
-    if [[ "${_leaf_wp_hash%% *}" = b1f879c4099c8aa8513ed04e2cd26ef53f457745a17310304ae414733626a2bc ]]; then
-        # This cleanup belongs to the port's process group, not other sessions.
-        if [[ "${1:-}" = cleanup ]]; then
-            exit 0
-        fi
-        _leaf_game=("${@:5}")
-        _leaf_env=()
-        while [[ "${_leaf_game[0]:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do
-            if [[ "${_leaf_game[0]}" != LD_PRELOAD=* ]]; then
-                _leaf_env+=("${_leaf_game[0]}")
-            fi
-            _leaf_game=("${_leaf_game[@]:1}")
-        done
-        if [[ "${_leaf_game[0]##*/}" = godot* && -x "${_leaf_game[0]}" ]]; then
-            exec /usr/bin/env "${_leaf_env[@]}" SDL_VIDEODRIVER=wayland \
-                CRUSTY_WLMODE=1 CRUSTY_WLDISP="$WAYLAND_DISPLAY" "${_leaf_game[@]}"
-        fi
-        # Westonpack 0.2.7.1 overwrites CRUSTY_WLMODE. Select its Mali Wayland
-        # branch in memory; keep $0 and arguments so its mounts still work.
-        source <(sed \
-            -e 's/^    rocknix_mode=0$/    rocknix_mode=1/' \
-            -e 's/^    pkill -9 -f "wp_weston( |$)"$/    if [ -n "${leaf_weston_pid:-}" ]; then kill "$leaf_weston_pid" 2>\/dev\/null || true; fi/' \
-            -e '/CRUSTY_SHOW_CURSOR=0 .*wp_weston .*--xwayland &$/a\
-leaf_weston_pid=$!' \
-            -e 's|export LD_LIBRARY_PATH=\$gllib_path|export LD_LIBRARY_PATH=$LEAF_PM_COMPAT_LIBS:$gllib_path|' \
-            "$0")
-        exit "$?"
+      -n "${WAYLAND_DISPLAY:-}" && -r "$0" ]] &&
+   grep -Fq 'eval "export CRUSTY_WLMODE=$rocknix_mode;' "$0" &&
+   grep -Eq '^[[:space:]]+rocknix_mode=0[[:space:]]*$' "$0" &&
+   grep -Eq '\./wp_weston .* -Swayland-5 --xwayland[[:space:]]*&$' "$0"; then
+    if [[ "${1:-}" = cleanup ]]; then
+        exit 0
     fi
-    unset _leaf_wp_hash
+
+    case "$WAYLAND_DISPLAY" in
+        /*) leaf_wp_host_socket="$WAYLAND_DISPLAY" ;;
+        *) leaf_wp_host_socket="${XDG_RUNTIME_DIR%/}/$WAYLAND_DISPLAY" ;;
+    esac
+    export XKB_CONFIG_ROOT="${XKB_CONFIG_ROOT:-/usr/share/X11/xkb}"
+    if [[ "${WP_32BIT:-0}" = 1 ]]; then
+        export CRUSTY_LIBEGL32="${CRUSTY_LIBEGL32:-/usr/lib32/libEGL.so.1}"
+        export CRUSTY_LIBSDL32="${CRUSTY_LIBSDL32:-/usr/lib32/libSDL2-2.0.so.0}"
+        export BOX86_LIBGL="${BOX86_LIBGL:-libGL.so.1}"
+    fi
+
+    leaf_wp_run() {
+        local libs="$gllib_path:$WRAPPED_LIBRARY_PATH:$WRAPPED_LIBRARY_PATH_MALI:$WRAPPED_LIBRARY_PATH_PANFROST:$APP_LIBRARY_PATH"
+        local preloads="${WRAPPED_PRELOAD:+$WRAPPED_PRELOAD:}${WRAPPED_PRELOAD_MALI:+$WRAPPED_PRELOAD_MALI:}${WRAPPED_PRELOAD_PANFROST:+$WRAPPED_PRELOAD_PANFROST:}"
+        local program custom_preload=0
+        local -a assignments=() elf=()
+
+        while [[ "${1:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do
+            [[ "$1" != LD_PRELOAD=* ]] || custom_preload=1
+            assignments+=("$1")
+            shift
+        done
+        if [[ "${WP_32BIT:-0}" = 1 && "$custom_preload" = 0 &&
+              "$gllib_preload" = */libcrusty.so && -x /lib/ld-linux-armhf.so.3 ]] &&
+           program="$(command -v "${1:-}")" && [[ -f "$program" ]]; then
+            read -r -a elf <<< "$(od -An -v -tu1 -N20 "$program" | tr '\n' ' ')"
+            if [[ "${elf[*]:0:6}" = '127 69 76 70 1 1' && "${elf[*]:18:2}" = '40 0' ]]; then
+                # Crusty is for the ARM child, not its aarch64 helper processes.
+                shift
+                env LD_LIBRARY_PATH="$libs" LD_PRELOAD="$preloads$LD_PRELOAD" "${assignments[@]}" \
+                    /lib/ld-linux-armhf.so.3 --preload "$gllib_preload" "$program" "$@"
+                return "$?"
+            fi
+        fi
+        env LD_LIBRARY_PATH="$libs" LD_PRELOAD="$preloads${gllib_preload:+$gllib_preload:}$LD_PRELOAD" \
+            "${assignments[@]}" "$@"
+    }
+
+    leaf_weston_pid=
+    leaf_weston_wait=0
+    leaf_wp_stop() {
+        if [[ -n "$leaf_weston_pid" ]]; then
+            kill "$leaf_weston_pid" 2>/dev/null || true
+            wait "$leaf_weston_pid" 2>/dev/null || true
+            leaf_weston_pid=
+        fi
+    }
+    trap leaf_wp_stop EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+
+    # Use the host Wayland socket for Crusty's output and the nested X server
+    # for the game. Keep argv intact and leave $PLATFORM for glibc to expand.
+    source <(sed \
+        -e 's/^\([[:space:]]*\)rocknix_mode=0[[:space:]]*$/\1rocknix_mode=1/' \
+        -e 's/^[[:space:]]*pkill -9 -f "wp_weston( |$)"[[:space:]]*$/    leaf_wp_stop/' \
+        -e '/eval "export CRUSTY_WLMODE=/c\
+    export CRUSTY_WLMODE=1 CRUSTY_WLDISP="$leaf_wp_host_socket" DISPLAY="$xsock"\
+    unset WAYLAND_DISPLAY SDL_VIDEODRIVER\
+    leaf_wp_run "${app_command[@]}"' \
+        -e 's/app_command="\${@:5}"/app_command=("${@:5}")/' \
+        -e '/^XWAYLAND_LD_LIBRARY_PATH=.* printenv$/d' \
+        -e '/\.\/wp_weston .* -Swayland-5 --xwayland[[:space:]]*&$/s/-Swayland-5/-Sleaf-weston-$$/' \
+        -e '/\.\/wp_weston .* --xwayland[[:space:]]*&$/a\
+leaf_weston_pid=$!' \
+        -e '/^while ! \[\[ -e \$xfile \]\]; do$/a\
+    if ! kill -0 "$leaf_weston_pid" 2>/dev/null || (( ++leaf_weston_wait > 150 )); then\
+        printf "%s\\n" "Westonpack: XWayland did not start." >&2\
+        exit 1\
+    fi' \
+        "$0")
+    exit "$?"
 fi

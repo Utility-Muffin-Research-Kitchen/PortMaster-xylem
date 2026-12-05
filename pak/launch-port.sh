@@ -41,6 +41,7 @@ shift
 bash "$pak_dir/scripts/ensure-portmaster.sh"
 ports_dir="${port_script%/*}"
 leaf_pm_floor "$ports_dir"
+mkdir -p -m 1777 /tmp/.X11-unix /tmp/.ICE-unix
 leaf_pm_layout
 if [ -z "${SDL_JOYSTICK_DEVICE:-}" ] && [ -n "${JAWAKA_INPUT_VIRTUAL_EVENT:-}" ] &&
    [ -e "$JAWAKA_INPUT_VIRTUAL_EVENT" ]; then
@@ -74,9 +75,8 @@ if leaf_pm_private_input; then
 fi
 
 export PATH="$pak_dir/compat/bin:$PATH"
-export LEAF_PM_COMPAT_LIBS="$pak_dir/compat/aarch64:$pak_dir/compat/armhf"
-export LD_LIBRARY_PATH="$LEAF_PM_COMPAT_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LD_PRELOAD="libpwm-guard.so${LD_PRELOAD:+:$LD_PRELOAD}"
+# The loader, not Bash, expands $PLATFORM for each native or armhf child.
+export LD_PRELOAD="$pak_dir/compat/\$PLATFORM/libpwm-guard.so${LD_PRELOAD:+:$LD_PRELOAD}"
 export BASH_ENV="$pak_dir/scripts/weston-compat.sh"
 export LEAF_PM_DISABLE_SELF_UPDATE=1
 cd -- "$ports_dir"
