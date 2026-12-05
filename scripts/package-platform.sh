@@ -20,7 +20,9 @@ cp "$cat_dir/LICENSE" "$package/LICENSES/Catastrophe.txt"
 cp "build/$platform/bin/portmaster-settings" "$package/bin/"
 cp build/compat/aarch64/libpwm-guard.so "$package/compat/aarch64/"
 cp build/compat/armhf/libpwm-guard.so "$package/compat/v8l/"
+# Leaf on xylem installs this pak for <board>-xylem; stock Leaf never lists it.
 sed "s/@PLATFORM@/$platform/g" pak/pak.json > "$package/pak.json"
+grep -q "\"platform\": \"$platform-xylem\"" "$package/pak.json"
 find "$package" -type d -name __pycache__ -prune -exec rm -rf {} +
 find "$package" -name .DS_Store -type f -delete
 chmod 755 "$package"/*.sh "$package"/scripts/*.sh "$package"/compat/bin/fbset
