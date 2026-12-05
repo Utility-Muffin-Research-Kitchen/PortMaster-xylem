@@ -9,6 +9,8 @@ can change your button layout or default install card, move a port between
 cards, update or restore the bundled PortMaster GUI, and repair a manual port
 drop. Updating or restoring keeps your configuration, downloaded runtimes,
 themes, and queued installs.
+Choose **Sync Artwork & Rescan Library** to refresh cover art and your list
+of installed ports without opening PortMaster.
 
 To sideload a PortMaster ZIP, put it in `Roms/PORTS/autoinstall/` on the card
 you selected in **Default Install Card**. Open **PortMaster** to install it.

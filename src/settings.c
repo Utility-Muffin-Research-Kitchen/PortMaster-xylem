@@ -76,6 +76,7 @@ static bool start(struct job *job, char *script, const char *action, const char 
         return false;
     }
     job->fd = pipefd[0];
+    cat_set_idle_wake_fd(job->fd);
     job->catalog = strcmp(action, "status") == 0;
     job->len = 0;
     if (job->output) job->output[0] = '\0';
@@ -110,6 +111,7 @@ static bool finish(struct job *job, int *result)
     pid_t waited = waitpid(job->pid, &status, WNOHANG);
     if (waited == 0 || (waited < 0 && errno == EINTR)) return false;
     output_read(job);
+    cat_set_idle_wake_fd(-1);
     close(job->fd);
     job->pid = 0;
     *result = waited > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : 1;

@@ -1,0 +1,16 @@
+--- funcs.txt
++++ funcs.txt
+@@ -50,9 +50,9 @@
+ # Extract the latest NotoSans.tar.xz
+ if [ -f "$controlfolder/pylibs/resources/NotoSans.tar.xz" ]; then
+-    # TODO: make sure this works on all CFW.
+-    $ESUDO tar -C "$controlfolder/pylibs/resources" -xf "$controlfolder/pylibs/resources/NotoSans.tar.xz"
+-
+-    if [ -f "$controlfolder/pylibs/resources/NotoSansJP-Regular.ttf" ]; then
++    # exFAT cannot restore the archive's POSIX ownership.
++    if $ESUDO tar --no-same-owner --warning=no-unknown-keyword \
++        -C "$controlfolder/pylibs/resources" \
++        -xf "$controlfolder/pylibs/resources/NotoSans.tar.xz"; then
+         $ESUDO rm -f "$controlfolder/pylibs/resources/NotoSans.tar.xz"
+     fi
+ fi
