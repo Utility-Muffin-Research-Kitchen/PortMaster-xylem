@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import unittest
@@ -124,6 +125,25 @@ class Fixture(unittest.TestCase):
                 pm.install(update=True)
         self.assertEqual(stamp.read_bytes(), original)
         self.assertFalse((self.live.parent / ".install-work").exists())
+
+    def test_reset_rejects_link_or_escape_in_bundled_archive(self):
+        self.call("scripts/ensure-portmaster.sh")
+        stamp = (self.live / pm.STAMP).read_bytes()
+        archive = self.pak / "vendor/portmaster-payload.tar.gz"
+        archive.unlink()
+        link = tarfile.TarInfo("PortMaster/outside")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../../outside"
+        escape = tarfile.TarInfo("PortMaster/../../outside")
+        for entry in (link, escape):
+            with self.subTest(entry=entry.name):
+                with tarfile.open(archive, "w:gz") as bundle:
+                    bundle.addfile(entry)
+                with self.assertRaisesRegex(ValueError, "Unexpected"):
+                    pm.install(force=True)
+                self.assertEqual((self.live / pm.STAMP).read_bytes(), stamp)
+                self.assertFalse((self.live.parent / ".install-work").exists())
+                self.assertFalse((self.live.parent / "outside").exists())
 
     def test_update_real_preparation_preserves_downloaded_runtimes(self):
         self.call("scripts/ensure-portmaster.sh")

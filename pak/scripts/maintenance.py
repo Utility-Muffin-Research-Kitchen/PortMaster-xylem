@@ -5,7 +5,7 @@ import ctypes
 import fcntl
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import socket
@@ -175,6 +175,28 @@ def recover_install(root):
     return live, new, old
 
 
+def extract_bundled(archive, scratch):
+    # The builder emits ordinary files and directories. Do not restore owner,
+    # timestamp, or other archive metadata on the card during a cold start.
+    with tarfile.open(archive, "r:gz") as bundle:
+        for member in bundle:
+            name = PurePosixPath(member.name)
+            if (name.is_absolute() or not name.parts or name.parts[0] != "PortMaster"
+                    or ".." in name.parts):
+                raise ValueError("Unexpected path in the bundled PortMaster payload.")
+            path = scratch / name
+            if member.isdir():
+                path.mkdir(exist_ok=True)
+            elif member.isfile() and not member.issparse():
+                mode = 0o755 if member.mode & 0o111 else 0o644
+                with bundle.extractfile(member) as source:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+                    with os.fdopen(fd, "wb") as output:
+                        shutil.copyfileobj(source, output, 256 * 1024)
+            else:
+                raise ValueError("Unexpected entry type in the bundled PortMaster payload.")
+
+
 def install(update=False, force=False):
     root = state_dir()
     with lock():
@@ -192,8 +214,7 @@ def install(update=False, force=False):
                 version = json.loads((PAK / "pak.json").read_text())["pak_version"]
                 staged = prepare(PAK, release, scratch / "PortMaster.zip", scratch, version)
             else:
-                with tarfile.open(PAK / "vendor/portmaster-payload.tar.gz", "r:gz") as bundle:
-                    bundle.extractall(scratch, filter="data")
+                extract_bundled(PAK / "vendor/portmaster-payload.tar.gz", scratch)
                 staged = scratch / "PortMaster"
                 if (staged / STAMP).read_text().strip() != stamp:
                     raise ValueError("Your bundled PortMaster payload does not match its stamp.")

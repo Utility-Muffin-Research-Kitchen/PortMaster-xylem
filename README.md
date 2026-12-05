@@ -3,6 +3,8 @@
 Browse and download Linux and indie ports on your Miniloong Pocket 1 or RG DS
 Plus running Leaf on Xylem. Open **PortMaster** in **Apps** and press **A**.
 Your installed ports appear under **Games > Ports**.
+Your first launch sets up the bundled PortMaster files on your primary card.
+PortMaster reuses them on later launches.
 
 Press **X** on **PortMaster** in **Apps** to open **PortMaster Settings**. You
 can change your button layout or default install card, move a port between
