@@ -880,6 +880,9 @@ def recover_moves():
                 flush_card(card)
             except OSError:
                 pass
+        # Leaf's library still has the port where the interrupted Move found
+        # it: a finished Move changed its card.
+        rescan()
     return messages
 
 

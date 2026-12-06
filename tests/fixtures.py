@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import contextlib
 import hashlib
 import json
 import os
@@ -20,6 +21,38 @@ PAYLOAD = ROOT / "build/payload"
 BINARY = ROOT / "build/native/bin/portmaster-settings"
 sys.path.insert(0, str(ROOT / "pak/scripts"))
 import maintenance as pm
+
+
+@contextlib.contextmanager
+def daemon_requests(path):
+    """Record the requests a stand-in jawakad gets while the block runs."""
+    seen, stop = [], threading.Event()
+    path.unlink(missing_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen(4)
+    server.settimeout(0.1)
+    def serve():
+        while not stop.is_set():
+            try:
+                client = server.accept()[0]
+            except socket.timeout:
+                continue
+            with client, client.makefile("rb") as stream:
+                size, = struct.unpack("!I", stream.read(4))
+                seen.append(json.loads(stream.read(size)))
+                data = b'{"type":"ok","action":"scan-library queued"}'
+                client.sendall(struct.pack("!I", len(data)) + data)
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    try:
+        yield seen
+    finally:
+        stop.set()
+        worker.join(2)
+        server.close()
+        path.unlink(missing_ok=True)
+
 
 
 class Fixture(unittest.TestCase):
@@ -397,8 +430,11 @@ pm.move("primary", "A Port.sh")
                     self.cli("status")
                     self.assertTrue(self.staged())
                     self.mount_secondary(True)
-                notice = json.loads(self.cli("status"))["notice"]
+                with daemon_requests(Path(os.environ["UMRK_DAEMON_SOCKET"])) as seen:
+                    notice = json.loads(self.cli("status"))["notice"]
                 self.assertEqual(self.staged(), [])
+                # A recovered Move asks Leaf to rescan; a cleaned-up staging alone doesn't.
+                self.assertEqual(seen, [] if point == "stage" else [{"type": "scan-library"}])
                 here, there = (self.secondary, self.primary) if finished else (self.primary, self.secondary)
                 self.assertTrue((here / "Roms/PORTS/A Port.sh").is_file())
                 self.assertEqual((here / "Roms/PORTS/game/game.dat").read_bytes(), b"game data")
