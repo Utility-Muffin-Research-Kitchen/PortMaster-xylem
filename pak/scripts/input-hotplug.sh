@@ -5,12 +5,35 @@ leaf_pm_private_input() {
 }
 
 # gptokeyb's virtual devices. Jawaka froze the launch's /dev/input; these are
-# the only devices a port may add to it.
+# the only devices a port may add to it. The pad is gptokeyb's Xbox 360 mode
+# ("xbox360", gptokeyb2's "-x"): a port that asks for it reads its buttons
+# from that pad, and Westonpack's CRUSTY_BLOCK_INPUT lets it open no other.
+# Only uinput devices are looked at, so a real Xbox 360 pad never matches.
 leaf_pm_hotplug_wanted() {
     case "$1" in
         'Fake Keyboard'|'Fake Keyboard Mouse'|'Fake Absolute Mouse') return 0 ;;
+        'Microsoft X-Box 360 pad') return 0 ;;
     esac
     return 1
+}
+
+# Let this launch's /dev/input hold device nodes. Jawaka builds the folder
+# under /run and binds it over /dev/input, and the bind keeps /run's nodev:
+# a node made there with mknod exists but can't be opened (EACCES). Only this
+# mount, in the launch's own namespace, loses the flag; its other flags stay.
+leaf_pm_hotplug_allow_nodes() {
+    local input="$1" id parent dev root point opts rest found=
+    while read -r id parent dev root point opts rest; do
+        [ "$point" != "$input" ] || found="$opts"
+    done < /proc/self/mountinfo
+    case ",$found," in
+        *,nodev,*) ;;
+        *) return 0 ;;
+    esac
+    found=",$found,"
+    found="${found/,nodev,/,dev,}"
+    found="${found#,}"
+    mount -o "remount,bind,${found%,}" "$input"
 }
 
 # Mirror new gptokeyb devices into the private /dev/input until TERM, remove
