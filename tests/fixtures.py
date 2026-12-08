@@ -324,6 +324,22 @@ class Fixture(unittest.TestCase):
                                 capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_patched_device_info_names_rockchip_chips_as_ports_test_them(self):
+        # Ports test for "RK3566"; the device tree, which device_info.txt reads on
+        # xylem, says "rk3566". Run the lines the patch adds, as shipped.
+        lines = (PAYLOAD / "PortMaster/device_info.txt").read_text().splitlines()
+        start = lines.index('export DEVICE_CPU="$(detect_dynamic_cpu)"') + 1
+        block = "\n".join(lines[start:lines.index("esac", start) + 1])
+        self.assertIn("rk[0-9]*)", block)
+        for detected, expected in (("rk3566", "RK3566"), ("rk3568", "RK3568"),
+                                   ("rk3326", "RK3326"), ("RK3566", "RK3566"),
+                                   ("a133plus", "a133plus"), ("h700", "h700"),
+                                   ("rknot", "rknot"), ("aarch64", "aarch64"), ("", "")):
+            result = subprocess.run(["/bin/sh", "-c", block + '\nprintf %s "$DEVICE_CPU"'],
+                                    env={**os.environ, "DEVICE_CPU": detected}, text=True,
+                                    capture_output=True)
+            self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
+
     def tree(self):
         return sorted((str(p), p.is_symlink() or p.read_bytes()) for p in self.root.rglob("*")
                       if not p.is_dir())
