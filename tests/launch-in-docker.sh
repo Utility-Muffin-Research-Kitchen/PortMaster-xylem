@@ -9,7 +9,8 @@ cat > "$fixture/pm-floor" <<'FLOOR'
 [[ "$1" = start && "$2" = /card/Roms/PORTS ]]
 FLOOR
 chmod +x "$fixture/pm-floor"
-printf 'mlp1\n' > "$fixture/board"
+# The board file under xylem's name; gui-in-docker.sh uses the old one.
+printf 'XYLEM_BOARD=mlp1\n' > "$fixture/board"
 cat > "$fixture/env" <<'ENV'
 export HOME=/card LANG=C.UTF-8
 ENV
@@ -37,7 +38,7 @@ docker run --rm --network none --platform linux/arm64 \
     -v "$PWD/$fixture/card/Roms/PORTS:/roms/ports" \
     -v "$PWD/$fixture/card/.userdata/portmaster:/opt/tools" \
     -v "$PWD/$fixture/pm-floor:/usr/bin/pm-floor:ro" \
-    -v "$PWD/$fixture/board:/etc/gg/board:ro" \
+    -v "$PWD/$fixture/board:/etc/xylem/board:ro" \
     -v "$PWD/$fixture/env:/usr/share/portmaster-floor/env:ro" \
     -e SDCARD_PATH=/card -e USERDATA_PATH=/card/.userdata -e LOGS_PATH=/card/logs \
     -e CAT_WINDOW_WIDTH=1024 -e CAT_WINDOW_HEIGHT=768 -e SDL_JOYSTICK_DEVICE=/card/roster \

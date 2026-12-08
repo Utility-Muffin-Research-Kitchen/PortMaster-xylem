@@ -12,7 +12,8 @@ cat > "$fixture/pm-floor" <<'FLOOR'
 [[ "$1" = start && "$2" = /card/Roms/PORTS ]]
 FLOOR
 chmod +x "$fixture/pm-floor"
-printf 'mlp1\n' > "$fixture/board"
+# The board file under its old name, as on images built before xylem's rename.
+printf 'GG_BOARD=mlp1\n' > "$fixture/board"
 printf 'export HOME=/card LANG=C.UTF-8\n' > "$fixture/env"
 printf '#!/bin/bash\r\nexit 0\r\n' > "$fixture/card/Roms/PORTS/Old Port.sh"
 docker run --rm --network none --platform linux/arm64 --cap-add SYS_ADMIN \
