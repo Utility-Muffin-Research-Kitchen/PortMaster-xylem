@@ -26,6 +26,19 @@ wait_for() {
     return 1
 }
 
+# The folder Jawaka binds over /dev/input comes from /run, which is nodev: a
+# node made in it exists but can't be opened. runtime.sh mounts this one the
+# same way; from here on it has to take nodes that open.
+grep -q " $PWD/$input [^ ]*nodev" /proc/self/mountinfo
+leaf_pm_hotplug_allow_nodes "$PWD/$input"
+if grep -q " $PWD/$input [^ ]*nodev" /proc/self/mountinfo; then
+    echo "The private input folder still refuses device nodes." >&2
+    exit 1
+fi
+grep -q " $PWD/$input [^ ]*nosuid" /proc/self/mountinfo
+# A second call has nothing to change.
+leaf_pm_hotplug_allow_nodes "$PWD/$input"
+
 add_event "$virtual/input1" event1 "Fake Keyboard"
 leaf_pm_hotplug_watch "$virtual" "$input" "$virtual"/input*/event* &
 watcher=$!
@@ -38,12 +51,19 @@ add_event "$physical/input2" event2 "Fake Keyboard"
 add_event "$virtual/input3" event3 "Unrelated Gamepad"
 add_event "$virtual/input4" event4 "Fake Keyboard Mouse"
 add_event "$virtual/input5" event5 "Fake Absolute Mouse"
-wait_for '[ -c "$input/event4" ] && [ -c "$input/event5" ]'
-for event in event1 event2 event3; do
+# gptokeyb's Xbox 360 mode. The same name on a real pad is not a virtual
+# device, and stays out.
+add_event "$virtual/input7" event7 "Microsoft X-Box 360 pad"
+add_event "$physical/input8" event8 "Microsoft X-Box 360 pad"
+wait_for '[ -c "$input/event4" ] && [ -c "$input/event5" ] && [ -c "$input/event7" ]'
+for event in event1 event2 event3 event8; do
     test ! -e "$input/$event"
 done
-for event in event4 event5; do
+for event in event4 event5 event7; do
     test "$(stat -c '%a %t:%T' "$input/$event")" = "660 1:3"
+    # A port has to be able to open what it sees (the fixture's nodes are
+    # /dev/null's).
+    : < "$input/$event"
 done
 
 # A device that goes takes its node with it, and a reused minor under a new
@@ -58,5 +78,6 @@ test ! -e "$input/event4"
 kill -TERM "$watcher"
 wait "$watcher" || true
 test ! -e "$input/event5"
+test ! -e "$input/event7"
 test -z "$(ls -A "$input")"
-printf '%s\n' "Private input watcher: mirrored only new gptokeyb devices, dropped removed ones, and cleaned up on exit."
+printf '%s\n' "Private input watcher: made the folder take device nodes, mirrored only new gptokeyb devices as nodes that open, dropped removed ones, and cleaned up on exit."

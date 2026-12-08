@@ -87,6 +87,8 @@ trap 'terminate 130' INT
 trap 'terminate 143' TERM
 
 if leaf_pm_private_input; then
+    leaf_pm_hotplug_allow_nodes /dev/input 2>/dev/null ||
+        log "Couldn't allow device nodes in this launch's /dev/input; a port won't see gptokeyb's keyboard or pad."
     leaf_pm_hotplug_watch /sys/devices/virtual/input /dev/input \
         /sys/devices/virtual/input/input*/event* >/dev/null 2>&1 &
     watcher_pid=$!

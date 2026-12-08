@@ -24,8 +24,12 @@ fi
 grep -h '/compat/.*libpwm-guard.so$' build/runtime/{arm64,armhf}.log
 printf '%s\n' "Both loaders selected their own PWM guard without relying on LD_LIBRARY_PATH."
 
-docker run "${common[@]}" --platform linux/arm64 --cap-add MKNOD \
-    --device-cgroup-rule 'c 1:3 m' --tmpfs /src/build/input-fixture:mode=0755 \
+# The private input folder as Jawaka mounts it on xylem: a tmpfs with nodev.
+# SYS_ADMIN is for the remount that lets it take nodes, as root has on a unit.
+docker run "${common[@]}" --platform linux/arm64 --cap-add MKNOD --cap-add SYS_ADMIN \
+    --security-opt apparmor=unconfined --device-cgroup-rule 'c 1:3 rwm' \
+    --tmpfs /src/build/input-fixture:mode=0755 \
+    --tmpfs /src/build/input-fixture/private-input:rw,nosuid,nodev,mode=0755 \
     "$xylem_image" bash tests/hotplug.sh
 
 geometry="$(CAT_WINDOW_WIDTH=1024 CAT_WINDOW_HEIGHT=768 bash pak/compat/bin/fbset)"
