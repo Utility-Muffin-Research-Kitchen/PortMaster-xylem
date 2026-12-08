@@ -1,0 +1,10 @@
+--- device_info.txt
++++ device_info.txt
+@@ -383,1 +383,7 @@
+ export DEVICE_CPU="$(detect_dynamic_cpu)"
++## Leaf on xylem: the device tree names the chip "rk3566", and ports test for
++## "RK3566" (stock Leaf's PortMaster reports it so). Rockchip names only:
++## ports test the others as detected ("a133plus", "h700").
++case "$DEVICE_CPU" in
++    rk[0-9]*) export DEVICE_CPU="$(printf '%s' "$DEVICE_CPU" | tr 'a-z' 'A-Z')" ;;
++esac
