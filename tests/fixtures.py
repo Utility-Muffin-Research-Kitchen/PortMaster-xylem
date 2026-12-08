@@ -22,6 +22,8 @@ BINARY = ROOT / "build/native/bin/portmaster-settings"
 sys.path.insert(0, str(ROOT / "pak/scripts"))
 import maintenance as pm
 
+# xylem's board file and its key, then the name images built before the rename use.
+BOARD_FILES = {"etc/xylem/board": "XYLEM_BOARD", "etc/gg/board": "GG_BOARD"}
 
 @contextlib.contextmanager
 def daemon_requests(path):
@@ -78,10 +80,11 @@ class Fixture(unittest.TestCase):
         self.mount_file = self.root / "mounts"
         self.mount_secondary(True)
         self.xylem = self.root / "xylem"
-        for name in ("etc/gg/board", "usr/bin/pm-floor", "usr/share/portmaster-floor/env"):
+        for name in ("usr/bin/pm-floor", "usr/share/portmaster-floor/env"):
             (self.xylem / name).parent.mkdir(parents=True, exist_ok=True)
             (self.xylem / name).write_text("mlp1\n")
         (self.xylem / "usr/bin/pm-floor").chmod(0o755)
+        self.use_board("etc/xylem/board")
         self.userdata = self.primary / ".userdata/mlp1"
         self.live = self.userdata / "portmaster/PortMaster"
         env = patch.dict(os.environ, {
@@ -101,6 +104,14 @@ class Fixture(unittest.TestCase):
         primary = str(self.primary).replace(" ", "\\040")
         self.mount_file.write_text(f"24 1 8:1 / {primary} rw - exfat /dev/sda1 rw\n" + (
             f"25 1 8:2 / {self.secondary} rw - ext4 /dev/sda2 rw\n" if attached else ""))
+
+    def use_board(self, board):
+        """Leave only this board file in the xylem root, or none."""
+        for name in BOARD_FILES:
+            (self.xylem / name).unlink(missing_ok=True)
+        if board:
+            (self.xylem / board).parent.mkdir(parents=True, exist_ok=True)
+            (self.xylem / board).write_text(f"{BOARD_FILES[board]}=mlp1\n")
 
     def call(self, script, *args, check=True):
         shell = "/bin/bash" if script.startswith("scripts/") else "/bin/sh"
@@ -313,15 +324,39 @@ class Fixture(unittest.TestCase):
                                 capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def tree(self):
+        return sorted((str(p), p.is_symlink() or p.read_bytes()) for p in self.root.rglob("*")
+                      if not p.is_dir())
+
     def test_entry_points_refuse_outside_xylem_before_writing(self):
-        (self.xylem / "etc/gg/board").unlink()
-        for script, args in (("launch.sh", ()), ("launch-port.sh", (str(self.port()[0]),)),
+        self.use_board(None)
+        port = str(self.port()[0])
+        before = self.tree()
+        for script, args in (("launch.sh", ()), ("launch-port.sh", (port,)),
                              ("settings.sh", ("--cli", "status"))):
             with self.subTest(script=script):
                 result = self.call(script, *args, check=False)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("runs only on Leaf on xylem", result.stdout + result.stderr)
                 self.assertFalse(self.userdata.exists(), f"{script} wrote before its guard")
+                self.assertEqual(self.tree(), before, f"{script} changed a file")
+
+    def test_entry_points_accept_either_board_file(self):
+        port = str(self.port()[0])
+        for board in BOARD_FILES:
+            self.use_board(board)
+            with self.subTest(board=board):
+                result = self.call("settings.sh", "--cli", "status", check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("layout", json.loads(result.stdout))
+                # Past the guard, both launchers seed PortMaster before they
+                # stop at the host's missing /usr/bin/pm-floor.
+                for script, args in (("launch.sh", ()), ("launch-port.sh", (port,))):
+                    shutil.rmtree(self.userdata, ignore_errors=True)
+                    result = self.call(script, *args, check=False)
+                    output = result.stdout + result.stderr
+                    self.assertNotIn("runs only on Leaf on xylem", output)
+                    self.assertTrue((self.live / pm.STAMP).is_file(), f"{script} stopped: {output}")
 
     def test_exit_sync_touches_only_launchers_changed_during_the_gui(self):
         old, _ = self.port()

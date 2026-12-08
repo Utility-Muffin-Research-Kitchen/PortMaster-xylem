@@ -7,10 +7,12 @@ leaf_pm_say() { ( trap '' XFSZ; exec 3>&2 2>/dev/null; printf '%s\n' "$*" >&3 ) 
 # This pak is for Leaf on xylem only. Stock firmware has its own PortMaster pak,
 # and this one must never seed or bind anything there, so every entry point
 # calls this before it writes anything. LEAF_PM_TEST_ROOT is for host tests.
+# xylem names its board file /etc/xylem/board; images built before the rename
+# name it /etc/gg/board.
 leaf_pm_require_xylem() {
     local root="${LEAF_PM_TEST_ROOT:-}"
-    if [ -f "$root/etc/gg/board" ] && [ -x "$root/usr/bin/pm-floor" ] &&
-       [ -f "$root/usr/share/portmaster-floor/env" ]; then
+    if { [ -f "$root/etc/xylem/board" ] || [ -f "$root/etc/gg/board" ]; } &&
+       [ -x "$root/usr/bin/pm-floor" ] && [ -f "$root/usr/share/portmaster-floor/env" ]; then
         return 0
     fi
     leaf_pm_say "This PortMaster pak runs only on Leaf on xylem, and this system isn't xylem. Nothing was changed. On stock firmware, install PortMaster from Pak Rat."
