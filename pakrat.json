@@ -11,7 +11,7 @@
     "packages": [
       {
         "platform": "mlp1-xylem",
-        "version": "0.1.0",
+        "version": "0.1.1",
         "artifact_name": "PortMaster.mlp1-xylem.pak.zip",
         "install_name": "PortMaster.pak",
         "runtime_manifest_path": "pak.json",
@@ -20,7 +20,7 @@
       },
       {
         "platform": "rgdsplus-xylem",
-        "version": "0.1.0",
+        "version": "0.1.1",
         "artifact_name": "PortMaster.rgdsplus-xylem.pak.zip",
         "install_name": "PortMaster.pak",
         "runtime_manifest_path": "pak.json",
