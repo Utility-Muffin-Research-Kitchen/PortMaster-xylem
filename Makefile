@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-VERSION := 0.1.0
+VERSION := 0.1.1
 PLATFORM ?= mlp1
 # Catastrophe on its xylem branch. A clean clone fetches exactly this commit,
 # and fetches again when the pin changes.

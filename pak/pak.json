@@ -3,7 +3,7 @@
   "icon": "res/icon.png",
   "settings": "settings.sh",
   "platform": "@PLATFORM@-xylem",
-  "pak_version": "0.1.0",
+  "pak_version": "0.1.1",
   "author": "UMRK",
   "repo_url": "https://github.com/Utility-Muffin-Research-Kitchen/PortMaster-xylem",
   "description": "Browse, download, and update Linux and indie ports with PortMaster. Press X in Apps for button layout, two-card moves, and maintenance."
