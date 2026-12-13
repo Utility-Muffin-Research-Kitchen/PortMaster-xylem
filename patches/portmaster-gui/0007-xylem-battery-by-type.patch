@@ -1,0 +1,44 @@
+--- pylibs/pugwash/util.py
++++ pylibs/pugwash/util.py
+@@ -31,8 +31,12 @@
+     Path("/sys/class/power_supply/qcom-battery/capacity"),
+     )
+ 
++## Then the handheld's own battery, whatever its name: mainline kernels name it
++## after the driver ("rk817-battery" on Leaf's xylem).
++POWER_SUPPLIES = Path("/sys/class/power_supply")
+ 
+-def battery_level(paths=BATTERY_PATHS):
++
++def battery_level(paths=BATTERY_PATHS, supplies=POWER_SUPPLIES):
+     """
+     The battery level as an int, or None if there is no battery we can read.
+     Files that can't be read or don't hold a number are skipped.
+@@ -40,6 +44,27 @@
+     for battery_file in paths:
+         try:
+             return int(Path(battery_file).read_text().strip())
++
++        except (OSError, ValueError):
++            continue
++
++    try:
++        supply_dirs = sorted(Path(supplies).iterdir())
++
++    except OSError:
++        supply_dirs = []
++
++    for supply in supply_dirs:
++        try:
++            if (supply / "type").read_text().strip() != "Battery":
++                continue
++
++            ## A wireless pad's battery has scope "Device".
++            scope = supply / "scope"
++            if scope.is_file() and scope.read_text().strip() == "Device":
++                continue
++
++            return int((supply / "capacity").read_text().strip())
+ 
+         except (OSError, ValueError):
+             continue

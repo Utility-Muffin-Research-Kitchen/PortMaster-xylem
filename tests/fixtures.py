@@ -340,6 +340,30 @@ class Fixture(unittest.TestCase):
                                     capture_output=True)
             self.assertEqual((result.returncode, result.stdout), (0, expected), result.stderr)
 
+    def test_patched_gui_finds_the_battery_by_type(self):
+        # Mainline names the battery after its driver; PortMaster's fixed paths
+        # miss "rk817-battery". sysfs entries are links to the device folders.
+        devices, supplies = self.root / "devices", self.root / "power_supply"
+        supplies.mkdir()
+        for name, attrs in (("ac", {"type": "Mains"}),
+                            ("pad-battery", {"type": "Battery", "scope": "Device",
+                                             "capacity": "12"}),
+                            ("rk817-battery", {"type": "Battery", "capacity": "73"}),
+                            ("rk817-charger", {"type": "USB"})):
+            (devices / name).mkdir(parents=True)
+            for attr, value in attrs.items():
+                (devices / name / attr).write_text(value + "\n")
+            (supplies / name).symlink_to(devices / name)
+        missing = self.root / "missing"
+        tree = PAYLOAD / "PortMaster"
+        code = (f"from pugwash.util import battery_level\n"
+                f"print(battery_level((), {str(supplies)!r}),\n"
+                f"      battery_level(({str(missing)!r},), {str(missing)!r}))\n")
+        result = subprocess.run([sys.executable, "-B", "-c", code], cwd=self.root, text=True,
+                                env={**os.environ, "PYTHONPATH": f"{tree}/pylibs:{tree}/exlibs"},
+                                capture_output=True)
+        self.assertEqual((result.returncode, result.stdout), (0, "73 None\n"), result.stderr)
+
     def tree(self):
         return sorted((str(p), p.is_symlink() or p.read_bytes()) for p in self.root.rglob("*")
                       if not p.is_dir())
